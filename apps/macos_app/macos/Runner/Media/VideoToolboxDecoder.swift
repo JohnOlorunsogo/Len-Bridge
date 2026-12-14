@@ -104,10 +104,13 @@ final class VideoToolboxDecoder {
   ) {
     if let sps, let pps {
       let vpsVal = vps ?? Data()
-      let changed =
-        codecId != cachedCodecId || vpsVal != cachedVps || sps != cachedSps || pps != cachedPps
-      if changed || session == nil {
-        rebuildDecompressionSession(codecId: codecId, vps: vpsVal, sps: sps, pps: pps)
+      let hasRequiredParams = (codecId != 0) || !vpsVal.isEmpty
+      if hasRequiredParams {
+        let changed =
+          codecId != cachedCodecId || vpsVal != cachedVps || sps != cachedSps || pps != cachedPps
+        if changed || session == nil {
+          rebuildDecompressionSession(codecId: codecId, vps: vpsVal, sps: sps, pps: pps)
+        }
       }
     }
 
@@ -162,7 +165,7 @@ final class VideoToolboxDecoder {
     guard sbStatus == noErr, let sampleBuffer else { return }
 
     var infoFlags = VTDecodeInfoFlags()
-    VTDecompressionSessionDecodeFrame(
+    let decodeStatus = VTDecompressionSessionDecodeFrame(
       session,
       sampleBuffer: sampleBuffer,
       flags: [._1xRealTimePlayback, ._EnableAsynchronousDecompression],
@@ -170,6 +173,10 @@ final class VideoToolboxDecoder {
     ) { [weak self] status, _, imageBuffer, _, _ in
       guard status == noErr, let imageBuffer else { return }
       self?.onDecodedFrame(imageBuffer, hostPtsNs, rotationQuadrant, mirrorHorizontal)
+    }
+    if decodeStatus == kVTInvalidSessionErr {
+      VTDecompressionSessionInvalidate(session)
+      self.session = nil
     }
   }
 

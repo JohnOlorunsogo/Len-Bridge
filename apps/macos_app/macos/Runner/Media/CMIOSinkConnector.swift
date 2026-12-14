@@ -130,7 +130,13 @@ final class CMIOSinkConnector {
     )
   }
 
-  private func discoverAndAttachSinkStream() {
+  /// Returns `true` if `"LensBridge Camera"` is currently registered and visible in CoreMediaIO
+  /// (i.e. Zoom, FaceTime, Google Meet, and QuickTime can select it).
+  func isCameraDeviceRegistered() -> Bool {
+    findLensBridgeDeviceId() != nil
+  }
+
+  private func findLensBridgeDeviceId() -> CMIODeviceID? {
     var propAddr = CMIOObjectPropertyAddress(
       mSelector: CMIOObjectPropertySelector(kCMIOHardwarePropertyDevices),
       mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
@@ -146,7 +152,7 @@ final class CMIOSinkConnector {
         &dataSize
       ) == kCMIOHardwareNoError, dataSize >= MemoryLayout<CMIODeviceID>.size
     else {
-      return
+      return nil
     }
 
     let count = Int(dataSize) / MemoryLayout<CMIODeviceID>.size
@@ -163,16 +169,23 @@ final class CMIOSinkConnector {
         &devices
       ) == kCMIOHardwareNoError
     else {
-      return
+      return nil
     }
 
     for dev in devices {
-      if copyStringProperty(objectId: dev, selector: CMIOObjectPropertySelector(kCMIOObjectPropertyName))
-        == Self.targetCameraName
-      {
-        attachToCameraDevice(dev)
-        return
+      if copyStringProperty(
+        objectId: dev,
+        selector: CMIOObjectPropertySelector(kCMIOObjectPropertyName)
+      ) == Self.targetCameraName {
+        return dev
       }
+    }
+    return nil
+  }
+
+  private func discoverAndAttachSinkStream() {
+    if let dev = findLensBridgeDeviceId() {
+      attachToCameraDevice(dev)
     }
   }
 
@@ -181,27 +194,10 @@ final class CMIOSinkConnector {
     observeDemandProperties(on: dev)
     pollAndForwardDemandProperties(on: dev)
 
-    var streamsAddr = CMIOObjectPropertyAddress(
-      mSelector: CMIOObjectPropertySelector(kCMIODevicePropertyStreams),
-      mScope: CMIOObjectPropertyScope(kCMIODevicePropertyScopeOutput),
-      mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
-    )
-    var size: UInt32 = 0
-    guard
-      CMIOObjectGetPropertyDataSize(dev, &streamsAddr, 0, nil, &size) == kCMIOHardwareNoError,
-      size >= MemoryLayout<CMIOStreamID>.size
-    else {
-      return
-    }
-
-    let count = Int(size) / MemoryLayout<CMIOStreamID>.size
-    var streams = [CMIOStreamID](repeating: 0, count: count)
-    var used: UInt32 = 0
-    guard
-      CMIOObjectGetPropertyData(dev, &streamsAddr, 0, nil, size, &used, &streams)
-        == kCMIOHardwareNoError,
-      let sinkId = streams.first
-    else {
+    // CMIOExtension sink streams are exposed on the device's INPUT scope (direction == 0),
+    // NOT the output/source scope read by Zoom/FaceTime. Query input scope first, then fall back
+    // to scanning global scope for any stream with kCMIOStreamPropertyDirection == 0 (sink).
+    guard let sinkId = findSinkStreamId(on: dev) else {
       return
     }
 
@@ -225,6 +221,56 @@ final class CMIOSinkConnector {
     if CMIODeviceStartStream(dev, sinkId) == kCMIOHardwareNoError {
       self.sinkStarted = true
     }
+  }
+
+  private func findSinkStreamId(on dev: CMIODeviceID) -> CMIOStreamID? {
+    let scopes: [CMIOObjectPropertyScope] = [
+      CMIOObjectPropertyScope(kCMIODevicePropertyScopeInput),
+      CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
+    ]
+    for scope in scopes {
+      var streamsAddr = CMIOObjectPropertyAddress(
+        mSelector: CMIOObjectPropertySelector(kCMIODevicePropertyStreams),
+        mScope: scope,
+        mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
+      )
+      var size: UInt32 = 0
+      guard
+        CMIOObjectGetPropertyDataSize(dev, &streamsAddr, 0, nil, &size) == kCMIOHardwareNoError,
+        size >= MemoryLayout<CMIOStreamID>.size
+      else {
+        continue
+      }
+      let count = Int(size) / MemoryLayout<CMIOStreamID>.size
+      var streams = [CMIOStreamID](repeating: 0, count: count)
+      var used: UInt32 = 0
+      guard
+        CMIOObjectGetPropertyData(dev, &streamsAddr, 0, nil, size, &used, &streams)
+          == kCMIOHardwareNoError
+      else {
+        continue
+      }
+      if scope == CMIOObjectPropertyScope(kCMIODevicePropertyScopeInput), let first = streams.first
+      {
+        return first
+      }
+      for streamId in streams {
+        var dirAddr = CMIOObjectPropertyAddress(
+          mSelector: CMIOObjectPropertySelector(kCMIOStreamPropertyDirection),
+          mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
+          mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
+        )
+        var direction: UInt32 = 1
+        var dirUsed: UInt32 = 0
+        let dirSize = UInt32(MemoryLayout<UInt32>.size)
+        if CMIOObjectGetPropertyData(streamId, &dirAddr, 0, nil, dirSize, &dirUsed, &direction)
+          == kCMIOHardwareNoError && direction == 0
+        {
+          return streamId
+        }
+      }
+    }
+    return nil
   }
 
   private func observeDemandProperties(on dev: CMIODeviceID) {

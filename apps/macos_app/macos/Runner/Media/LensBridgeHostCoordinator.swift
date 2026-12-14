@@ -263,6 +263,10 @@ final class LensBridgeHostCoordinator: NSObject, OSSystemExtensionRequestDelegat
   }
 
   private func refreshExtensionPresenceStatus() {
+    if cmioConnector.isCameraDeviceRegistered() {
+      extensionStatus = "active"
+      return
+    }
     let embeddedPath =
       Bundle.main.bundleURL
       .appendingPathComponent("Contents/Library/SystemExtensions")
@@ -286,6 +290,18 @@ final class LensBridgeHostCoordinator: NSObject, OSSystemExtensionRequestDelegat
         "status": extensionStatus,
         "message":
           "macOS requires LensBridge.app to live in /Applications before activating CameraExtension. Run scripts/install_sysext.sh or move LensBridge.app to /Applications.",
+      ])
+      return
+    }
+    let hasProvisioningProfile = FileManager.default.fileExists(
+      atPath: Bundle.main.bundleURL.appendingPathComponent("Contents/embedded.provisionprofile").path
+    )
+    if !hasProvisioningProfile {
+      extensionStatus = "needs_provisioning_profile"
+      result?([
+        "status": extensionStatus,
+        "message":
+          "LensBridge.app was built without a System Extension provisioning profile (Debug fallback). Sign in to Xcode -> Settings -> Accounts (Team A94Y64M4JL) and run scripts/install_sysext.sh Release so macOS allows LensBridge Camera to register.",
       ])
       return
     }
@@ -337,9 +353,17 @@ final class LensBridgeHostCoordinator: NSObject, OSSystemExtensionRequestDelegat
   func request(_ request: OSSystemExtensionRequest, didFailWithError error: Error) {
     extensionStatus = "error"
     methodChannel?.invokeMethod("onExtensionStatusChanged", arguments: extensionStatus)
+    let nsErr = error as NSError
+    let friendlyMsg: String
+    if nsErr.domain == OSSystemExtensionErrorDomain && nsErr.code == OSSystemExtensionError.missingEntitlement.rawValue {
+      friendlyMsg =
+        "Missing System Extension entitlement/provisioning profile. Sign in to Xcode (Team A94Y64M4JL) and rebuild via scripts/install_sysext.sh Release."
+    } else {
+      friendlyMsg = error.localizedDescription
+    }
     if let cb = pendingActivationResult {
       pendingActivationResult = nil
-      cb(["status": "error", "message": error.localizedDescription])
+      cb(["status": "error", "message": friendlyMsg])
     }
   }
 
@@ -410,7 +434,7 @@ final class LensBridgeHostCoordinator: NSObject, OSSystemExtensionRequestDelegat
   }
 
   static func discoverLocalIpv4Addresses() -> [String] {
-    var results: [String] = []
+    var scored: [(priority: Int, ip: String)] = []
     var ifaddr: UnsafeMutablePointer<ifaddrs>?
     guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else {
       return ["127.0.0.1"]
@@ -421,6 +445,8 @@ final class LensBridgeHostCoordinator: NSObject, OSSystemExtensionRequestDelegat
     while let iface = cursor?.pointee {
       defer { cursor = iface.ifa_next }
       guard let sa = iface.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) else { continue }
+      let flags = Int32(iface.ifa_flags)
+      guard (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0 else { continue }
       let name = String(cString: iface.ifa_name)
       guard name.hasPrefix("en") || name.hasPrefix("bridge") else { continue }
       var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
@@ -434,11 +460,25 @@ final class LensBridgeHostCoordinator: NSObject, OSSystemExtensionRequestDelegat
         NI_NUMERICHOST
       ) == 0 {
         let ip = String(cString: host)
-        if !ip.hasPrefix("127.") && !results.contains(ip) {
-          results.append(ip)
+        // Skip loopback and RFC 3927 link-local (169.254.x.x) addresses.
+        if ip.hasPrefix("127.") || ip.hasPrefix("169.254.") {
+          continue
+        }
+        if !scored.contains(where: { $0.ip == ip }) {
+          let priority: Int
+          if name == "en0" {
+            priority = 0
+          } else if name.hasPrefix("en") {
+            priority = 1
+          } else {
+            priority = 2
+          }
+          scored.append((priority, ip))
         }
       }
     }
+    scored.sort { $0.priority < $1.priority }
+    let results = scored.map { $0.ip }
     return results.isEmpty ? ["127.0.0.1"] : results
   }
 }

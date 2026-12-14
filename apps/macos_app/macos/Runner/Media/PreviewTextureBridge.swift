@@ -1,9 +1,16 @@
+import CoreImage
 import CoreVideo
 import FlutterMacOS
 import Foundation
+import Metal
 
 /// Zero-copy `FlutterTexture` sharing the latest `IOSurface`-backed `CVPixelBuffer` directly
 /// with Flutter's Metal compositor at 60fps — zero pixel bytes ever enter Dart!
+///
+/// NOTE: Flutter's macOS `FlutterTexture` Metal renderer requires `kCVPixelFormatType_32BGRA`.
+/// `VideoToolboxDecoder` and `FrameProcessorPipeline` output `NV12` (`420v`) for `CMIOExtension`;
+/// this bridge GPU-converts incoming `NV12` buffers into a pooled `IOSurface`-backed `32BGRA`
+/// pixel buffer on Metal so live camera preview always renders smoothly.
 final class PreviewTextureBridge: NSObject, FlutterTexture {
   private weak var textureRegistry: FlutterTextureRegistry?
   private(set) var textureId: Int64 = -1
@@ -11,8 +18,25 @@ final class PreviewTextureBridge: NSObject, FlutterTexture {
   private let bufferLock = NSLock()
   private var latestPixelBuffer: CVPixelBuffer?
 
+  private let convertLock = NSLock()
+  private let ciContext: CIContext
+  private var bgraPool: CVPixelBufferPool?
+  private var bgraPoolWidth: Int = 0
+  private var bgraPoolHeight: Int = 0
+
   init(textureRegistry: FlutterTextureRegistry) {
     self.textureRegistry = textureRegistry
+    if let dev = MTLCreateSystemDefaultDevice() {
+      self.ciContext = CIContext(
+        mtlDevice: dev,
+        options: [
+          .workingColorSpace: CGColorSpace(name: CGColorSpace.sRGB) as Any,
+          .cacheIntermediates: false,
+        ]
+      )
+    } else {
+      self.ciContext = CIContext()
+    }
     super.init()
     self.textureId = textureRegistry.register(self)
   }
@@ -25,8 +49,17 @@ final class PreviewTextureBridge: NSObject, FlutterTexture {
 
   /// Publishes a newly decoded & processed `IOSurface` `CVPixelBuffer` to the Flutter preview texture.
   func publishFrame(_ pixelBuffer: CVPixelBuffer) {
+    let displayBuffer: CVPixelBuffer
+    if CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA {
+      displayBuffer = pixelBuffer
+    } else if let converted = convertToBgraSurface(pixelBuffer) {
+      displayBuffer = converted
+    } else {
+      displayBuffer = pixelBuffer
+    }
+
     bufferLock.lock()
-    latestPixelBuffer = pixelBuffer
+    latestPixelBuffer = displayBuffer
     bufferLock.unlock()
 
     let id = textureId
@@ -35,6 +68,57 @@ final class PreviewTextureBridge: NSObject, FlutterTexture {
         self?.textureRegistry?.textureFrameAvailable(id)
       }
     }
+  }
+
+  private func convertToBgraSurface(_ src: CVPixelBuffer) -> CVPixelBuffer? {
+    let width = CVPixelBufferGetWidth(src)
+    let height = CVPixelBufferGetHeight(src)
+    guard width > 0 && height > 0 else { return nil }
+
+    convertLock.lock()
+    defer { convertLock.unlock() }
+
+    if bgraPool == nil || bgraPoolWidth != width || bgraPoolHeight != height {
+      let poolAttrs: [CFString: Any] = [
+        kCVPixelBufferPoolMinimumBufferCountKey: 3
+      ]
+      let bufferAttrs: [CFString: Any] = [
+        kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+        kCVPixelBufferWidthKey: width,
+        kCVPixelBufferHeightKey: height,
+        kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+        kCVPixelBufferMetalCompatibilityKey: true,
+      ]
+      var created: CVPixelBufferPool?
+      if CVPixelBufferPoolCreate(
+        kCFAllocatorDefault,
+        poolAttrs as CFDictionary,
+        bufferAttrs as CFDictionary,
+        &created
+      ) == kCVReturnSuccess {
+        bgraPool = created
+        bgraPoolWidth = width
+        bgraPoolHeight = height
+      }
+    }
+
+    guard let pool = bgraPool else { return nil }
+    var dst: CVPixelBuffer?
+    guard
+      CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &dst) == kCVReturnSuccess,
+      let dst
+    else {
+      return nil
+    }
+
+    let ciImage = CIImage(cvPixelBuffer: src)
+    ciContext.render(
+      ciImage,
+      to: dst,
+      bounds: CGRect(x: 0, y: 0, width: width, height: height),
+      colorSpace: CGColorSpace(name: CGColorSpace.sRGB)
+    )
+    return dst
   }
 
   func copyPixelBuffer() -> Unmanaged<CVPixelBuffer>? {
