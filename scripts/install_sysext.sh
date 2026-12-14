@@ -6,20 +6,42 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 # shellcheck source=scripts/env.sh
 source "${SCRIPT_DIR}/env.sh"
 
-CONFIGURATION="${1:-Debug}"
-APP_BUNDLE="${ROOT_DIR}/apps/macos_app/build/macos/Build/Products/${CONFIGURATION}/LensBridge.app"
+CONFIGURATION="${1:-Release}"
+PROFILE_LOWER="$(echo "${CONFIGURATION}" | tr '[:upper:]' '[:lower:]')"
 
-if [[ ! -d "${APP_BUNDLE}" ]]; then
-  echo "[LensBridge] Built bundle not found at ${APP_BUNDLE}. Building macOS app first..."
-  "${SCRIPT_DIR}/build_rust_macos.sh" "$(echo "${CONFIGURATION}" | tr '[:upper:]' '[:lower:]')"
+"${SCRIPT_DIR}/build_rust_macos.sh" "${PROFILE_LOWER}"
+swift "${SCRIPT_DIR}/configure_macos_xcodeproj.swift"
+
+echo "[LensBridge] Attempting provisioned System Extension build (-allowProvisioningUpdates, Team A94Y64M4JL)..."
+if (
+  cd "${ROOT_DIR}/apps/macos_app/macos"
+  xcodebuild \
+    -workspace Runner.xcworkspace \
+    -scheme Runner \
+    -configuration "${CONFIGURATION}" \
+    -derivedDataPath "${ROOT_DIR}/apps/macos_app/build/macos" \
+    -allowProvisioningUpdates \
+    CODE_SIGN_STYLE=Automatic \
+    DEVELOPMENT_TEAM=A94Y64M4JL \
+    build
+); then
+  echo "[LensBridge] Provisioned build succeeded with Team A94Y64M4JL System Extension profile."
+else
+  echo "[LensBridge] WARN: Xcode Automatic Provisioning could not contact Apple Developer Portal."
+  echo "[LensBridge]       Sign in under Xcode -> Settings -> Accounts (Team A94Y64M4JL) to register"
+  echo "[LensBridge]       com.tekskillz.lensbridge & com.tekskillz.lensbridge.cameraextension."
+  echo "[LensBridge]       Falling back to local Apple Development debug bundle..."
+  CONFIGURATION="Debug"
   (
     cd "${ROOT_DIR}/apps/macos_app"
-    if [[ "${CONFIGURATION}" == "Release" ]]; then
-      flutter build macos --release
-    else
-      flutter build macos --debug
-    fi
+    flutter build macos --debug
   )
+fi
+
+APP_BUNDLE="${ROOT_DIR}/apps/macos_app/build/macos/Build/Products/${CONFIGURATION}/LensBridge.app"
+if [[ ! -d "${APP_BUNDLE}" ]]; then
+  echo "ERROR: Expected app bundle at ${APP_BUNDLE} was not found." >&2
+  exit 1
 fi
 
 DEST_APP="/Applications/LensBridge.app"

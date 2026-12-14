@@ -56,6 +56,9 @@ apps/macos_app/macos/RustLibs/*.h
 apps/macos_app/macos/AudioDriver/build/
 apps/macos_app/macos/Resources/*.driver/
 
+# Release packaging artifacts
+dist/
+
 # Secrets & certificates
 *.p12
 *.mobileprovision
