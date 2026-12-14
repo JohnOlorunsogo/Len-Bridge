@@ -35,9 +35,13 @@ class MacSystemIntegrationStatus {
   String get extensionStatusLabel => switch (cameraExtensionStatus) {
     'active' => 'Active in macOS Camera Extensions',
     'awaiting_user_approval' => 'Awaiting System Settings Approval',
+    'will_complete_after_reboot' => 'Will Activate After macOS Reboot',
+    'needs_provisioning_profile' =>
+      'Needs Team A94Y64M4JL Provisioning Profile (Run install_sysext.sh Release)',
     'requires_applications_folder' ||
     'ready_needs_applications_install' => 'Move to /Applications to Activate',
     'not_bundled' => 'Not Bundled',
+    'error' => 'Activation Error (See Notice Above)',
     _ => 'Bundled & Ready to Activate',
   };
 

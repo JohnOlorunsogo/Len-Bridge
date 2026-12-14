@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:lensbridge_ffi/lensbridge_ffi.dart';
 import 'package:lensbridge_ui/lensbridge_ui.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -31,23 +32,84 @@ class PairingView extends ConsumerWidget {
         (MacStudioState s) => s.integrationStatus.localIpv4Addresses,
       ),
     );
+    final telemetry = ref.watch(
+      macStudioProvider.select((MacStudioState s) => s.telemetry),
+    );
     final ctrl = ref.read(macStudioProvider.notifier);
+    final hasActivePhone =
+        telemetry.pairedDeviceName != null &&
+        telemetry.phase != ContinuityPhase.idle;
 
     return SingleChildScrollView(
       padding: const EdgeInsets.all(LensBridgeSpacing.xl),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
+          if (hasActivePhone) ...<Widget>[
+            _ActiveConnectionCard(
+              telemetry: telemetry,
+              onOpenStudio: () => context.go('/'),
+            ),
+            const SizedBox(height: LensBridgeSpacing.lg),
+          ],
           _QrPairingCard(
             ticket: qrTicket,
             hostFingerprint: fingerprint,
             localIps: localIps,
-            onRefreshTicket: ctrl.regenerateQrTicket,
+            onRefreshTicket: () => unawaited(ctrl.regenerateQrTicket()),
           ),
           const SizedBox(height: LensBridgeSpacing.lg),
           _WiredUsbDiscoveryCard(
             devices: usbDevices,
             onRescan: () => unawaited(ctrl.refreshUsbDevices()),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ActiveConnectionCard extends StatelessWidget {
+  const _ActiveConnectionCard({
+    required this.telemetry,
+    required this.onOpenStudio,
+  });
+
+  final TelemetrySnapshot telemetry;
+  final VoidCallback onOpenStudio;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final peer = telemetry.pairedDeviceName ?? 'Android Camera';
+    final statusText = telemetry.phase.isStreaming
+        ? 'Live · ${telemetry.transport.label} · '
+              '${telemetry.encodedFps.toStringAsFixed(0)} fps'
+        : 'Connected (Standby) · ${telemetry.transport.label}';
+
+    return HairlineSectionCard(
+      title: 'Active Phone Connection',
+      trailing: _PairingActionButton(
+        icon: Icons.videocam_outlined,
+        label: 'Open Preview',
+        semanticLabel: 'Open live Studio preview for $peer',
+        onTap: onOpenStudio,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Text(
+            peer,
+            style: theme.textTheme.titleMedium?.copyWith(
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: LensBridgeSpacing.xs),
+          Text(
+            statusText,
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
           ),
         ],
       ),

@@ -272,12 +272,17 @@ final class LensBridgeHostCoordinator: NSObject, OSSystemExtensionRequestDelegat
       .appendingPathComponent("Contents/Library/SystemExtensions")
       .appendingPathComponent("\(Self.cameraExtensionBundleId).systemextension")
       .path
+    let hasProvisioningProfile = FileManager.default.fileExists(
+      atPath: Bundle.main.bundleURL.appendingPathComponent("Contents/embedded.provisionprofile").path
+    )
     if !FileManager.default.fileExists(atPath: embeddedPath) {
       extensionStatus = "not_bundled"
     } else if !Bundle.main.bundlePath.hasPrefix("/Applications/") {
       if extensionStatus == "checking" {
         extensionStatus = "ready_needs_applications_install"
       }
+    } else if !hasProvisioningProfile {
+      extensionStatus = "needs_provisioning_profile"
     } else if extensionStatus == "checking" {
       extensionStatus = "bundled_ready"
     }

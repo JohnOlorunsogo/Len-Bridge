@@ -262,11 +262,17 @@ class MacStudioController extends Notifier<MacStudioState> {
     state = state.copyWith(usbDevices: devices, integrationStatus: integration);
   }
 
-  /// Generates a fresh 5-minute `Noise_XXpsk3` QR pairing ticket.
-  void regenerateQrTicket() {
-    final ips = state.integrationStatus.localIpv4Addresses;
-    final ticket = ref.read(bridgeClientProvider).createQrTicket(ips);
+  /// Generates a fresh 5-minute `Noise_XXpsk3` QR pairing ticket using the
+  /// Mac's current LAN IPv4 addresses.
+  Future<void> regenerateQrTicket() async {
+    final integration = await ref
+        .read(macNativeClientProvider)
+        .getSystemIntegrationStatus();
+    final ticket = ref
+        .read(bridgeClientProvider)
+        .createQrTicket(integration.localIpv4Addresses);
     state = state.copyWith(
+      integrationStatus: integration,
       qrTicket: ticket,
       statusBanner: 'Generated fresh 5-minute encrypted QR pairing ticket.',
     );

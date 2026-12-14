@@ -125,6 +125,39 @@ void main() {
     },
   );
 
+  testWidgets(
+    'shows active phone connection in Pair Phone and honest provisioning status in Extensions',
+    (WidgetTester tester) async {
+      await tester.binding.setSurfaceSize(const Size(1040, 1100));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final bridge = FakeBridgeControllerClient();
+      final native = FakeMacNativeHostClient(
+        initialStatus: const MacSystemIntegrationStatus(
+          cameraExtensionStatus: 'needs_provisioning_profile',
+          runningFromApplications: true,
+          localIpv4Addresses: <String>['192.168.1.42'],
+        ),
+      );
+
+      await tester.pumpWidget(buildTestApp(bridge: bridge, native: native));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Pair Phone'));
+      await tester.pumpAndSettle();
+      expect(find.text('Active Phone Connection'), findsOneWidget);
+      expect(find.text('Galaxy S24 Ultra'), findsOneWidget);
+      expect(find.text('Open Preview'), findsOneWidget);
+
+      await tester.tap(find.text('Extensions'));
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('Needs Team A94Y64M4JL Provisioning Profile'),
+        findsOneWidget,
+      );
+    },
+  );
+
   testWidgets('renders cleanly without layout overflow at 2.0x text scaling', (
     WidgetTester tester,
   ) async {

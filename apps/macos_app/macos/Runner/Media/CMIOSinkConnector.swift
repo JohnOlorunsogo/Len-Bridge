@@ -194,9 +194,9 @@ final class CMIOSinkConnector {
     observeDemandProperties(on: dev)
     pollAndForwardDemandProperties(on: dev)
 
-    // CMIOExtension sink streams are exposed on the device's INPUT scope (direction == 0),
-    // NOT the output/source scope read by Zoom/FaceTime. Query input scope first, then fall back
-    // to scanning global scope for any stream with kCMIOStreamPropertyDirection == 0 (sink).
+    // In CoreMediaIO (host-centric naming), CMIOExtensionStreamDirection.sink maps to
+    // kCMIODevicePropertyScopeOutput (kCMIOStreamPropertyDirection == 0), while the public
+    // .source capture stream read by Zoom/FaceTime is kCMIODevicePropertyScopeInput (direction == 1).
     guard let sinkId = findSinkStreamId(on: dev) else {
       return
     }
@@ -204,9 +204,9 @@ final class CMIOSinkConnector {
     var queueUnmanaged: Unmanaged<CMSimpleQueue>?
     let copyStatus = CMIOStreamCopyBufferQueue(
       sinkId,
-      { _, refcon, _ in
-        if let refcon {
-          Unmanaged<CMSampleBuffer>.fromOpaque(refcon).release()
+      { _, token, _ in
+        if let token {
+          Unmanaged<CMSampleBuffer>.fromOpaque(token).release()
         }
       },
       nil,
@@ -225,7 +225,7 @@ final class CMIOSinkConnector {
 
   private func findSinkStreamId(on dev: CMIODeviceID) -> CMIOStreamID? {
     let scopes: [CMIOObjectPropertyScope] = [
-      CMIOObjectPropertyScope(kCMIODevicePropertyScopeInput),
+      CMIOObjectPropertyScope(kCMIODevicePropertyScopeOutput),
       CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
     ]
     for scope in scopes {
@@ -250,7 +250,7 @@ final class CMIOSinkConnector {
       else {
         continue
       }
-      if scope == CMIOObjectPropertyScope(kCMIODevicePropertyScopeInput), let first = streams.first
+      if scope == CMIOObjectPropertyScope(kCMIODevicePropertyScopeOutput), let first = streams.first
       {
         return first
       }
@@ -263,6 +263,7 @@ final class CMIOSinkConnector {
         var direction: UInt32 = 1
         var dirUsed: UInt32 = 0
         let dirSize = UInt32(MemoryLayout<UInt32>.size)
+        // kCMIOStreamPropertyDirection: 0 = output (CMIOExtension .sink), 1 = input (.source).
         if CMIOObjectGetPropertyData(streamId, &dirAddr, 0, nil, dirSize, &dirUsed, &direction)
           == kCMIOHardwareNoError && direction == 0
         {
