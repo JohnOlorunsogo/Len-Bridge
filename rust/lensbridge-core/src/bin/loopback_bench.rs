@@ -125,7 +125,9 @@ fn main() {
     let true_alpha = 1.000_050; // +50 ppm drift
     let one_way_prop_us: u64 = 3_000; // 3 ms base Wi-Fi air delay (6 ms RTT)
 
-    let total_video_frames = 600usize; // 10.0s @ 60fps
+    let args: Vec<String> = std::env::args().collect();
+    let soak_mode = args.iter().any(|a| a == "--soak");
+    let total_video_frames = if soak_mode { 3_600usize } else { 600usize };
     let mut next_frame_force_idr = false;
     let mut decoded_video_frames = 0usize;
     let mut decoded_audio_frames = 0usize;
@@ -136,6 +138,11 @@ fn main() {
         let capture_offset_us = (frame_idx as u64) * 16_667;
         let android_pts_us = base_android_us + capture_offset_us;
         let mac_emit_us = base_mac_us + ((capture_offset_us as f64) * true_alpha) as u64;
+        // Simulate a mid-call USB -> Wi-Fi handover clock discontinuity during --soak runs.
+        let discontinuity = soak_mode && frame_idx == 1_800;
+        if discontinuity {
+            next_frame_force_idr = true;
+        }
 
         // Encode & packetize video frame.
         let annex_b = build_synthetic_hevc_annex_b(frame_idx, next_frame_force_idr);
@@ -151,7 +158,7 @@ fn main() {
                     is_config: conv_meta.is_config_only,
                     rotation: RotationQuadrant::Deg0,
                     mirror_horizontal: false,
-                    clock_discontinuity: false,
+                    clock_discontinuity: discontinuity,
                     enable_xor_fec: true,
                 },
                 hvcc_wire,
