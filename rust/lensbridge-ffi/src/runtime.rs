@@ -299,6 +299,8 @@ impl BridgeRuntime {
         >,
     ) -> Result<(), String> {
         let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
         let mut rx_buf = BytesMut::with_capacity(8192);
 
         let first_env = read_next_envelope(&mut stream, &mut rx_buf)?;
@@ -696,6 +698,8 @@ impl BridgeRuntime {
         let (addr, mut stream) = connected
             .ok_or_else(|| format!("failed to connect to macOS host ({last_err})"))?;
         let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
         let local_id = {
             let mut g = self.inner.lock().expect("runtime mutex");
@@ -784,6 +788,8 @@ impl BridgeRuntime {
         let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
             .map_err(|e| format!("failed to connect to paired host {addr}: {e}"))?;
         let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
         let local_id = {
             let mut g = self.inner.lock().expect("runtime mutex");
