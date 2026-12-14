@@ -1,0 +1,212 @@
+syntax = "proto3";
+
+package lensbridge.control.v1;
+
+enum VideoCodec {
+  VIDEO_CODEC_UNSPECIFIED = 0;
+  VIDEO_CODEC_HEVC = 1;
+  VIDEO_CODEC_AVC = 2;
+}
+
+enum TransportKind {
+  TRANSPORT_KIND_UNSPECIFIED = 0;
+  TRANSPORT_KIND_USB_ADB = 1;
+  TRANSPORT_KIND_USB_AOA = 2;
+  TRANSPORT_KIND_USB_NCM = 3;
+  TRANSPORT_KIND_WIFI_5GHZ = 4;
+  TRANSPORT_KIND_WIFI_24GHZ = 5;
+}
+
+enum ThermalStatus {
+  THERMAL_STATUS_NONE = 0;
+  THERMAL_STATUS_LIGHT = 1;
+  THERMAL_STATUS_MODERATE = 2;
+  THERMAL_STATUS_SEVERE = 3;
+  THERMAL_STATUS_CRITICAL = 4;
+}
+
+enum LensFacing {
+  LENS_FACING_BACK = 0;
+  LENS_FACING_FRONT = 1;
+  LENS_FACING_EXTERNAL = 2;
+}
+
+message PairInit {
+  string device_id = 1;
+  string device_name = 2;
+  bytes noise_handshake_msg = 3;
+  uint32 protocol_version = 4;
+}
+
+message PairConfirm {
+  string device_id = 1;
+  string device_name = 2;
+  bytes noise_handshake_msg = 3;
+  uint32 udp_media_port = 4;
+  uint32 session_tag = 5;
+}
+
+message SessionRekey {
+  uint32 new_epoch = 1;
+  uint32 new_session_tag = 2;
+  bytes rekey_nonce_salt = 3;
+}
+
+message SessionAck {
+  uint64 acked_seq = 1;
+  bool accepted = 2;
+  string reason = 3;
+}
+
+message VideoFormatSpec {
+  uint32 width = 1;
+  uint32 height = 2;
+  uint32 fps = 3;
+  uint32 target_bitrate_kbps = 4;
+  VideoCodec codec = 5;
+  bool low_latency_fec = 6;
+}
+
+message StartStream {
+  VideoFormatSpec video = 1;
+  bool enable_audio = 2;
+  string preferred_lens_id = 3;
+  float zoom_ratio = 4;
+  bool oled_blackout = 5;
+}
+
+message StopStream {
+  string reason = 1;
+  bool enter_armed_standby = 2;
+}
+
+message UpdateStreamFormat {
+  VideoFormatSpec video = 1;
+  uint32 active_consumer_count = 2;
+}
+
+message RequestKeyframe {
+  uint32 last_good_frame_id = 1;
+  string reason = 2;
+}
+
+message MicroNack {
+  uint32 frame_id = 1;
+  repeated uint32 missing_packet_seqs = 2;
+}
+
+message TargetBitrateUpdate {
+  uint32 target_bitrate_kbps = 1;
+  bool enable_xor_fec = 2;
+}
+
+message SetLens {
+  string lens_id = 1;
+  LensFacing facing = 2;
+  float default_zoom_ratio = 3;
+}
+
+message SetZoomRatio {
+  float zoom_ratio = 1;
+  bool smooth_ramp = 2;
+}
+
+message SetExposureCompensation {
+  float ev_offset = 1;
+}
+
+message LockAutoFocus {
+  bool locked = 1;
+  float normalized_x = 2;
+  float normalized_y = 3;
+}
+
+message ToggleTorch {
+  bool enabled = 1;
+}
+
+message SetDeskView {
+  bool enabled = 1;
+  float homography_tilt_deg = 2;
+  float desk_zoom_scale = 3;
+}
+
+message SetOledBlackout {
+  bool enabled = 1;
+}
+
+message ClockPing {
+  uint64 ping_id = 1;
+  uint64 mac_send_mono_ns = 2;
+}
+
+message ClockPong {
+  uint64 ping_id = 1;
+  uint64 mac_send_mono_ns = 2;
+  uint64 android_recv_mono_ns = 3;
+  uint64 android_send_mono_ns = 4;
+}
+
+message LensCapability {
+  string lens_id = 1;
+  string label = 2;
+  LensFacing facing = 3;
+  float min_zoom_ratio = 4;
+  float max_zoom_ratio = 5;
+  float focal_length_mm = 6;
+  bool is_logical_multi_camera = 7;
+  bool supports_60fps = 8;
+  bool supports_4k = 9;
+}
+
+message CapabilitiesReport {
+  string manufacturer = 1;
+  string model = 2;
+  uint32 android_sdk_int = 3;
+  bool supports_hevc_hw = 4;
+  bool supports_avc_hw = 5;
+  repeated LensCapability lenses = 6;
+}
+
+message DeviceTelemetry {
+  uint32 battery_percent = 1;
+  bool is_charging = 2;
+  ThermalStatus thermal_status = 3;
+  uint32 rtt_us = 4;
+  uint32 packet_loss_ppm = 5;
+  uint32 bitrate_kbps = 6;
+  float encoded_fps = 7;
+  bool stationary_mount_active = 8;
+  string active_lens_id = 9;
+  float active_zoom_ratio = 10;
+  TransportKind active_transport = 11;
+  bool oled_blackout_active = 12;
+}
+
+message ControlEnvelope {
+  uint64 seq = 1;
+  uint64 sent_mono_us = 2;
+  oneof payload {
+    PairInit pair_init = 10;
+    PairConfirm pair_confirm = 11;
+    SessionRekey session_rekey = 12;
+    SessionAck session_ack = 13;
+    StartStream start_stream = 20;
+    StopStream stop_stream = 21;
+    UpdateStreamFormat update_stream_format = 22;
+    RequestKeyframe request_keyframe = 23;
+    MicroNack micro_nack = 24;
+    TargetBitrateUpdate target_bitrate_update = 25;
+    SetLens set_lens = 30;
+    SetZoomRatio set_zoom_ratio = 31;
+    SetExposureCompensation set_exposure_compensation = 32;
+    LockAutoFocus lock_auto_focus = 33;
+    ToggleTorch toggle_torch = 34;
+    SetDeskView set_desk_view = 35;
+    SetOledBlackout set_oled_blackout = 36;
+    ClockPing clock_ping = 40;
+    ClockPong clock_pong = 41;
+    CapabilitiesReport capabilities_report = 42;
+    DeviceTelemetry device_telemetry = 43;
+  }
+}

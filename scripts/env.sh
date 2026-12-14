@@ -54,3 +54,8 @@ fi
 
 # Ensure Cargo and Homebrew binaries are on PATH.
 export PATH="${HOME}/.cargo/bin:/opt/homebrew/bin:${PATH}"
+
+# Avoid macOS SecureTransport libcurl HTTP/2 multiplexing stalls against Fastly CDN.
+export CARGO_HTTP_MULTIPLEXING=false
+export CARGO_HTTP_TIMEOUT=30
+

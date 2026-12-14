@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+  "lensbridge-proto",
+  "lensbridge-crypto",
+  "lensbridge-transport",
+  "lensbridge-discovery",
+  "lensbridge-core",
+  "lensbridge-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Tekskillz Technology LLC"]
+
+[workspace.dependencies]
+aes-gcm = "0.10"
+anyhow = "1.0"
+base64 = "0.22"
+bytes = "1.7"
+chacha20poly1305 = "0.10"
+flutter_rust_bridge = "=2.13.0"
+hkdf = "0.12"
+jni = "0.21"
+libc = "0.2"
+mdns-sd = "0.11"
+nusb = "0.1"
+opus-pure = "0.2.6"
+prost = "0.13"
+prost-build = "0.13"
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+snow = "0.9"
+socket2 = { version = "0.5", features = ["all"] }
+thiserror = "2.0"
+tokio = { version = "1.40", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
+tracing = "0.1"
+zeroize = { version = "1.8", features = ["derive"] }

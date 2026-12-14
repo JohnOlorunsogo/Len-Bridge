@@ -1,0 +1,25 @@
+[package]
+name = "lensbridge-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "lensbridge_ffi"
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[dependencies]
+anyhow.workspace = true
+flutter_rust_bridge.workspace = true
+lensbridge-core = { path = "../lensbridge-core" }
+lensbridge-crypto = { path = "../lensbridge-crypto" }
+lensbridge-discovery = { path = "../lensbridge-discovery" }
+lensbridge-proto = { path = "../lensbridge-proto" }
+lensbridge-transport = { path = "../lensbridge-transport" }
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni.workspace = true

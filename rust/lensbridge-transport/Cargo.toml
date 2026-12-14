@@ -1,0 +1,20 @@
+[package]
+name = "lensbridge-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+lensbridge-crypto = { path = "../lensbridge-crypto" }
+lensbridge-proto = { path = "../lensbridge-proto" }
+libc.workspace = true
+opus-pure.workspace = true
+serde.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nusb.workspace = true
