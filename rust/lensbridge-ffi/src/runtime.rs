@@ -1,0 +1,1418 @@
+//! Live multi-threaded Rust control & media runtime powering both macOS Host and Android Companion.
+
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use bytes::BytesMut;
+use lensbridge_core::{
+    ContinuitySessionMachine, KalmanClockSynchronizer, SessionCommand, SessionPhase,
+};
+use lensbridge_crypto::{
+    MediaCipherSuite, MediaDirection, NoiseControlHandshake, QrPairingPayload, StaticIdentity,
+    StatelessMediaOpener, StatelessMediaSealer, decode_exact_32, generate_media_seed,
+};
+use lensbridge_discovery::{
+    BleProximityEndpoint, LENSBRIDGE_BLE_SERVICE_UUID, MdnsDiscoveryAgent,
+};
+use lensbridge_proto::control::control_envelope::Payload;
+use lensbridge_proto::{
+    ControlEnvelope, PairConfirm, PairInit, RequestKeyframe, SetDeskView, SetExposureCompensation,
+    SetLens, SetOledBlackout, SetZoomRatio, StartStream, StopStream, ThermalStatus, ToggleTorch,
+    TransportKind, UpdateStreamFormat, VideoFormatSpec, encode_framed_envelope,
+    try_decode_framed_envelope,
+};
+use lensbridge_transport::audio::{
+    LowLatencyOpusDecoder, LowLatencyOpusEncoder, OPUS_FRAME_SAMPLES_PER_CH,
+};
+use lensbridge_transport::bitstream::{BitstreamConverter, unpack_video_access_unit};
+use lensbridge_transport::header::{RotationQuadrant, StreamId, WireCodecId};
+use lensbridge_transport::pacer::{
+    MediaPacketizer, OutboundFrameMeta, configure_low_latency_udp_socket,
+};
+use lensbridge_transport::reassembly::{MediaReassembler, ReassemblerConfig, RecoveryAction};
+use lensbridge_transport::usb_adb::{DEFAULT_LENSBRIDGE_USB_PORT, PureRustAdbClient};
+
+use crate::api::{
+    FfiAndroidHardwareCommand, FfiDiscoveredPeer, FfiIdentityBundle, FfiQrPairingTicket,
+    FfiSessionStatus,
+};
+use crate::c_media::{dispatch_video_frame_to_native_sink, write_decoded_audio_to_shm};
+
+/// Returns the singleton process-wide [`BridgeRuntime`].
+pub(crate) fn global_runtime() -> &'static Arc<BridgeRuntime> {
+    static RT: OnceLock<Arc<BridgeRuntime>> = OnceLock::new();
+    RT.get_or_init(|| Arc::new(BridgeRuntime::new()))
+}
+
+#[allow(dead_code)]
+struct ActiveSenderMedia {
+    peer_udp_addr: SocketAddr,
+    udp_socket: UdpSocket,
+    hevc_converter: BitstreamConverter,
+    avc_converter: BitstreamConverter,
+    opus_encoder: LowLatencyOpusEncoder,
+    audio_staging_f32: Vec<f32>,
+    packetizer: MediaPacketizer,
+    enable_xor_fec: bool,
+}
+
+struct RuntimeInner {
+    device_name: String,
+    identity: StaticIdentity,
+    control_port: u16,
+    media_udp_port: u16,
+    active_qr_psk: Option<[u8; 32]>,
+    paired_peer_name: Option<String>,
+    paired_peer_pub: Option<[u8; 32]>,
+    session: ContinuitySessionMachine,
+    battery_percent: u32,
+    is_charging: bool,
+    thermal_status: ThermalStatus,
+    rtt_us: u32,
+    packet_loss_ppm: u32,
+    bitrate_kbps: u32,
+    fps: f32,
+    active_lens_id: String,
+    active_zoom_ratio: f32,
+    exposure_ev: f32,
+    torch_enabled: bool,
+    desk_view_enabled: bool,
+    oled_blackout_enabled: bool,
+    stationary_mount_active: bool,
+    control_tx_queue: VecDeque<ControlEnvelope>,
+    next_control_seq: u64,
+    android_hw_commands: VecDeque<FfiAndroidHardwareCommand>,
+    mdns_agent: Option<MdnsDiscoveryAgent>,
+}
+
+/// Thread-safe Rust control and media orchestrator shared by FRB, Swift C-ABI, and Kotlin JNI.
+pub(crate) struct BridgeRuntime {
+    started_at: Instant,
+    listeners_running: AtomicBool,
+    inner: Mutex<RuntimeInner>,
+    sender_media: Mutex<Option<ActiveSenderMedia>>,
+}
+
+impl BridgeRuntime {
+    fn new() -> Self {
+        let identity = StaticIdentity::generate().expect("CSPRNG static identity");
+        Self {
+            started_at: Instant::now(),
+            listeners_running: AtomicBool::new(false),
+            inner: Mutex::new(RuntimeInner {
+                device_name: "LensBridge Node".to_string(),
+                identity,
+                control_port: DEFAULT_LENSBRIDGE_USB_PORT,
+                media_udp_port: DEFAULT_LENSBRIDGE_USB_PORT + 1,
+                active_qr_psk: None,
+                paired_peer_name: None,
+                paired_peer_pub: None,
+                session: ContinuitySessionMachine::new(),
+                battery_percent: 100,
+                is_charging: false,
+                thermal_status: ThermalStatus::None,
+                rtt_us: 0,
+                packet_loss_ppm: 0,
+                bitrate_kbps: 10_000,
+                fps: 0.0,
+                active_lens_id: "0".to_string(),
+                active_zoom_ratio: 1.0,
+                exposure_ev: 0.0,
+                torch_enabled: false,
+                desk_view_enabled: false,
+                oled_blackout_enabled: false,
+                stationary_mount_active: false,
+                control_tx_queue: VecDeque::new(),
+                next_control_seq: 1,
+                android_hw_commands: VecDeque::new(),
+                mdns_agent: None,
+            }),
+            sender_media: Mutex::new(None),
+        }
+    }
+
+    fn mono_us(&self) -> u64 {
+        self.started_at.elapsed().as_micros() as u64
+    }
+
+    fn mono_ns(&self) -> u64 {
+        self.started_at.elapsed().as_nanos() as u64
+    }
+
+    pub(crate) fn init_node(
+        self: &Arc<Self>,
+        device_name: String,
+        persisted_priv_b64: Option<String>,
+        persisted_pub_b64: Option<String>,
+        start_host_listeners: bool,
+    ) -> Result<FfiIdentityBundle, String> {
+        let identity = match (persisted_priv_b64, persisted_pub_b64) {
+            (Some(priv_b64), Some(pub_b64)) if !priv_b64.is_empty() && !pub_b64.is_empty() => {
+                let priv_k = decode_exact_32(&priv_b64).map_err(|e| e.to_string())?;
+                let pub_k = decode_exact_32(&pub_b64).map_err(|e| e.to_string())?;
+                StaticIdentity::from_slices(&priv_k, &pub_k).map_err(|e| e.to_string())?
+            }
+            _ => StaticIdentity::generate().map_err(|e| e.to_string())?,
+        };
+
+        let priv_out = URL_SAFE_NO_PAD.encode(identity.private_key());
+        let pub_out = identity.public_key_b64();
+        let fp = identity.public_fingerprint();
+
+        {
+            let mut guard = self.inner.lock().expect("runtime mutex");
+            guard.device_name = device_name.clone();
+            guard.identity = identity;
+        }
+
+        if start_host_listeners && !self.listeners_running.swap(true, Ordering::SeqCst) {
+            self.spawn_host_listeners()?;
+        }
+
+        let guard = self.inner.lock().expect("runtime mutex");
+        Ok(FfiIdentityBundle {
+            private_key_b64: priv_out,
+            public_key_b64: pub_out,
+            public_fingerprint: fp,
+            control_port: guard.control_port,
+            media_udp_port: guard.media_udp_port,
+        })
+    }
+
+    fn spawn_host_listeners(self: &Arc<Self>) -> Result<(), String> {
+        let tcp_listener = TcpListener::bind(("0.0.0.0", DEFAULT_LENSBRIDGE_USB_PORT))
+            .or_else(|_| TcpListener::bind(("0.0.0.0", 0)))
+            .map_err(|e| format!("failed to bind control TCP socket: {e}"))?;
+        let control_port = tcp_listener
+            .local_addr()
+            .map_err(|e| e.to_string())?
+            .port();
+
+        let udp_socket = UdpSocket::bind(("0.0.0.0", DEFAULT_LENSBRIDGE_USB_PORT + 1))
+            .or_else(|_| UdpSocket::bind(("0.0.0.0", 0)))
+            .map_err(|e| format!("failed to bind media UDP socket: {e}"))?;
+        let _ = configure_low_latency_udp_socket(&udp_socket);
+        let media_udp_port = udp_socket.local_addr().map_err(|e| e.to_string())?.port();
+
+        {
+            let mut guard = self.inner.lock().expect("runtime mutex");
+            guard.control_port = control_port;
+            guard.media_udp_port = media_udp_port;
+            if let Ok(mut mdns) = MdnsDiscoveryAgent::new() {
+                let fp = guard.identity.public_fingerprint();
+                let name = guard.device_name.clone();
+                let _ = mdns.advertise_host(
+                    &fp,
+                    &name,
+                    &fp,
+                    IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                    control_port,
+                    media_udp_port,
+                );
+                guard.mdns_agent = Some(mdns);
+            }
+        }
+
+        let shared_rx: Arc<Mutex<Option<(MediaReassembler, KalmanClockSynchronizer, LowLatencyOpusDecoder)>>> =
+            Arc::new(Mutex::new(None));
+
+        // Spawn UDP media receiver thread.
+        let rt_udp = Arc::clone(self);
+        let rx_udp = Arc::clone(&shared_rx);
+        thread::Builder::new()
+            .name("lensbridge-udp-rx".into())
+            .spawn(move || {
+                let _ = udp_socket.set_read_timeout(Some(Duration::from_millis(4)));
+                let mut buf = [0u8; 2048];
+                loop {
+                    let now_us = rt_udp.mono_us();
+                    let now_ns = rt_udp.mono_ns();
+                    match udp_socket.recv_from(&mut buf) {
+                        Ok((n, _peer)) => {
+                            let mut guard = rx_udp.lock().expect("rx mutex");
+                            if let Some((ref mut reasm, ref mut clk, ref mut opus_dec)) = *guard {
+                                if let Ok(step) = reasm.ingest_packet(now_us, &buf[..n]) {
+                                    rt_udp.handle_reassembly_step(
+                                        step, clk, opus_dec, now_us, now_ns,
+                                    );
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            let mut guard = rx_udp.lock().expect("rx mutex");
+                            if let Some((ref mut reasm, ref mut clk, ref mut opus_dec)) = *guard {
+                                let step = reasm.poll_timers(now_us);
+                                if !step.actions.is_empty() || !step.frames.is_empty() {
+                                    rt_udp.handle_reassembly_step(
+                                        step, clk, opus_dec, now_us, now_ns,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+
+        // Spawn TCP Noise control acceptor thread.
+        let rt_tcp = Arc::clone(self);
+        let rx_tcp = Arc::clone(&shared_rx);
+        thread::Builder::new()
+            .name("lensbridge-ctrl-accept".into())
+            .spawn(move || {
+                for incoming in tcp_listener.incoming().flatten() {
+                    let rt_conn = Arc::clone(&rt_tcp);
+                    let rx_conn = Arc::clone(&rx_tcp);
+                    let _ = thread::spawn(move || {
+                        let _ = rt_conn.serve_inbound_control_connection(incoming, rx_conn);
+                    });
+                }
+            })
+            .map_err(|e| e.to_string())?;
+
+        Ok(())
+    }
+
+    fn serve_inbound_control_connection(
+        &self,
+        mut stream: TcpStream,
+        shared_rx: Arc<
+            Mutex<Option<(MediaReassembler, KalmanClockSynchronizer, LowLatencyOpusDecoder)>>,
+        >,
+    ) -> Result<(), String> {
+        let _ = stream.set_nodelay(true);
+        let mut rx_buf = BytesMut::with_capacity(8192);
+
+        let first_env = read_next_envelope(&mut stream, &mut rx_buf)?;
+        let Payload::PairInit(pair_init) = first_env
+            .payload
+            .ok_or_else(|| "empty initial envelope".to_string())?
+        else {
+            return Err("expected PairInit handshake start".into());
+        };
+
+        let (local_id, active_psk, udp_port, host_name) = {
+            let g = self.inner.lock().expect("runtime mutex");
+            (
+                g.identity.clone(),
+                g.active_qr_psk,
+                g.media_udp_port,
+                g.device_name.clone(),
+            )
+        };
+
+        let is_xxpsk3_pairing = active_psk.is_some();
+        let completed = if let Some(psk) = active_psk {
+            // 3-message Noise_XXpsk3 pairing flow:
+            let mut hs = NoiseControlHandshake::new_pairing_responder(&local_id, &psk)
+                .map_err(|e| e.to_string())?;
+            hs.read_message(&pair_init.noise_handshake_msg)
+                .map_err(|e| e.to_string())?;
+            let msg2 = hs.write_message(b"").map_err(|e| e.to_string())?;
+
+            let reply = ControlEnvelope {
+                seq: 1,
+                sent_mono_us: self.mono_us(),
+                payload: Some(Payload::PairConfirm(PairConfirm {
+                    device_id: local_id.public_fingerprint(),
+                    device_name: host_name,
+                    noise_handshake_msg: msg2,
+                    udp_media_port: udp_port as u32,
+                    session_tag: 0,
+                })),
+            };
+            stream
+                .write_all(&encode_framed_envelope(&reply).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+
+            let env3 = read_next_envelope(&mut stream, &mut rx_buf)?;
+            let Payload::PairInit(msg3_wrap) = env3
+                .payload
+                .ok_or_else(|| "missing msg3 payload".to_string())?
+            else {
+                return Err("expected msg3 PairInit".into());
+            };
+            let seed_vec = hs
+                .read_message(&msg3_wrap.noise_handshake_msg)
+                .map_err(|e| e.to_string())?;
+            if seed_vec.len() != 32 {
+                return Err("invalid 32-byte media_seed in handshake".into());
+            }
+            let mut seed = [0u8; 32];
+            seed.copy_from_slice(&seed_vec);
+            hs.into_completed(&seed, None).map_err(|e| e.to_string())?
+        } else {
+            // 1-RTT Noise_IK trusted reconnect:
+            let mut hs =
+                NoiseControlHandshake::new_ik_responder(&local_id).map_err(|e| e.to_string())?;
+            let seed_vec = hs
+                .read_ik_initial_or_signal_fallback(&pair_init.noise_handshake_msg)
+                .map_err(|e| e.to_string())?;
+            if seed_vec.len() != 32 {
+                return Err("invalid 32-byte media_seed in IK hello".into());
+            }
+            let mut seed = [0u8; 32];
+            seed.copy_from_slice(&seed_vec);
+            let msg2 = hs.write_message(b"ok").map_err(|e| e.to_string())?;
+            let done = hs.into_completed(&seed, None).map_err(|e| e.to_string())?;
+
+            let reply = ControlEnvelope {
+                seq: 1,
+                sent_mono_us: self.mono_us(),
+                payload: Some(Payload::PairConfirm(PairConfirm {
+                    device_id: local_id.public_fingerprint(),
+                    device_name: host_name,
+                    noise_handshake_msg: msg2,
+                    udp_media_port: udp_port as u32,
+                    session_tag: done.media_keys.session_tag as u32,
+                })),
+            };
+            stream
+                .write_all(&encode_framed_envelope(&reply).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            done
+        };
+
+        // Install stateless AEAD media opener for UDP receiver!
+        let opener = StatelessMediaOpener::new(
+            MediaCipherSuite::Aes256Gcm,
+            &completed.media_keys.android_to_mac_key,
+            completed.media_keys.epoch,
+            MediaDirection::AndroidToMac,
+        );
+        {
+            let mut rx_guard = shared_rx.lock().expect("rx mutex");
+            *rx_guard = Some((
+                MediaReassembler::new(
+                    completed.media_keys.session_tag,
+                    opener,
+                    ReassemblerConfig::default(),
+                ),
+                KalmanClockSynchronizer::default(),
+                LowLatencyOpusDecoder::new(1).map_err(|e| e.to_string())?,
+            ));
+        }
+
+        if is_xxpsk3_pairing {
+            let ack = ControlEnvelope {
+                seq: 2,
+                sent_mono_us: self.mono_us(),
+                payload: Some(Payload::SessionAck(lensbridge_proto::SessionAck {
+                    acked_seq: 2,
+                    accepted: true,
+                    reason: "media_reassembler_ready".to_string(),
+                })),
+            };
+            stream
+                .write_all(&encode_framed_envelope(&ack).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        }
+
+        // Update session state and flush initial StartStream if demand is active!
+        {
+            let mut g = self.inner.lock().expect("runtime mutex");
+            g.paired_peer_name = Some(pair_init.device_name);
+            g.paired_peer_pub = Some(completed.remote_static_public);
+            g.active_qr_psk = None;
+            g.session.set_paired_device(&pair_init.device_id);
+            let cmds = g.session.on_handshake_established();
+            enqueue_session_commands(&mut g, cmds, self.mono_us());
+        }
+
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
+        loop {
+            // Flush queued outbound control envelopes.
+            let pending: Vec<ControlEnvelope> = {
+                let mut g = self.inner.lock().expect("runtime mutex");
+                g.control_tx_queue.drain(..).collect()
+            };
+            for env in pending {
+                if let Ok(framed) = encode_framed_envelope(&env) {
+                    if stream.write_all(&framed).is_err() {
+                        self.on_control_link_closed();
+                        return Ok(());
+                    }
+                }
+            }
+
+            let mut tmp = [0u8; 2048];
+            match stream.read(&mut tmp) {
+                Ok(0) => {
+                    self.on_control_link_closed();
+                    return Ok(());
+                }
+                Ok(n) => {
+                    rx_buf.extend_from_slice(&tmp[..n]);
+                    while let Ok(Some(env)) = try_decode_framed_envelope(&mut rx_buf) {
+                        self.handle_inbound_host_envelope(env);
+                    }
+                }
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(_) => {
+                    self.on_control_link_closed();
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    fn on_control_link_closed(&self) {
+        let mut g = self.inner.lock().expect("runtime mutex");
+        let cmds = g.session.on_active_transport_disconnected();
+        enqueue_session_commands(&mut g, cmds, self.mono_us());
+    }
+
+    fn handle_inbound_host_envelope(&self, env: ControlEnvelope) {
+        let Some(payload) = env.payload else {
+            return;
+        };
+        let mut g = self.inner.lock().expect("runtime mutex");
+        if let Payload::DeviceTelemetry(t) = payload {
+            g.battery_percent = t.battery_percent;
+            g.is_charging = t.is_charging;
+            g.thermal_status =
+                ThermalStatus::try_from(t.thermal_status).unwrap_or(ThermalStatus::None);
+            g.rtt_us = t.rtt_us;
+            g.packet_loss_ppm = t.packet_loss_ppm;
+            g.bitrate_kbps = t.bitrate_kbps;
+            g.fps = t.encoded_fps;
+            g.stationary_mount_active = t.stationary_mount_active;
+            g.active_lens_id = t.active_lens_id;
+            g.active_zoom_ratio = t.active_zoom_ratio;
+            g.oled_blackout_enabled = t.oled_blackout_active;
+
+            let thermal = g.thermal_status;
+            if let Some(cmd) = g
+                .session
+                .on_telemetry_tick(thermal, t.rtt_us, t.packet_loss_ppm)
+            {
+                enqueue_session_commands(&mut g, vec![cmd], self.mono_us());
+            }
+        }
+    }
+
+    fn handle_reassembly_step(
+        &self,
+        step: lensbridge_transport::reassembly::ReassemblyStep,
+        clk: &mut KalmanClockSynchronizer,
+        opus_dec: &mut LowLatencyOpusDecoder,
+        now_us: u64,
+        now_ns: u64,
+    ) {
+        if !step.actions.is_empty() {
+            let mut g = self.inner.lock().expect("runtime mutex");
+            for action in step.actions {
+                let seq = next_seq(&mut g);
+                let payload = match action {
+                    RecoveryAction::SendMicroNack {
+                        frame_id,
+                        missing_packet_seqs,
+                    } => Payload::MicroNack(lensbridge_proto::MicroNack {
+                        frame_id,
+                        missing_packet_seqs,
+                    }),
+                    RecoveryAction::SendPli {
+                        last_good_frame_id,
+                        reason,
+                    } => Payload::RequestKeyframe(RequestKeyframe {
+                        last_good_frame_id,
+                        reason: reason.to_string(),
+                    }),
+                };
+                g.control_tx_queue.push_back(ControlEnvelope {
+                    seq,
+                    sent_mono_us: now_us,
+                    payload: Some(payload),
+                });
+            }
+        }
+
+        for frame in step.frames {
+            let mapped_ns = clk.map_capture_pts_us_to_mac_ns(
+                frame.capture_pts_us,
+                now_ns,
+                frame.clock_discontinuity,
+            );
+            match frame.stream_id {
+                StreamId::Video => {
+                    if let Ok(unpacked) = unpack_video_access_unit(&frame.payload) {
+                        dispatch_video_frame_to_native_sink(
+                            frame.codec,
+                            frame.frame_id,
+                            mapped_ns,
+                            frame.rotation,
+                            frame.mirror_horizontal,
+                            &unpacked,
+                        );
+                    }
+                }
+                StreamId::Audio => {
+                    if let Ok(pcm) = opus_dec.decode_20ms_f32(&frame.payload) {
+                        write_decoded_audio_to_shm(&pcm, mapped_ns);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn create_qr_ticket(
+        &self,
+        candidate_ips: Vec<String>,
+    ) -> Result<FfiQrPairingTicket, String> {
+        let now_sec = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let expires_sec = now_sec + 300; // 5-minute QR expiry
+
+        let mut g = self.inner.lock().expect("runtime mutex");
+        let ips = if candidate_ips.is_empty() {
+            vec!["127.0.0.1".to_string()]
+        } else {
+            candidate_ips
+        };
+        let (qr, psk) = QrPairingPayload::new_random_psk(
+            g.device_name.clone(),
+            g.identity.public_key(),
+            g.control_port,
+            ips,
+            LENSBRIDGE_BLE_SERVICE_UUID,
+            expires_sec,
+        );
+        let qr_uri = qr.to_qr_uri().map_err(|e| e.to_string())?;
+        g.active_qr_psk = Some(psk);
+
+        Ok(FfiQrPairingTicket {
+            qr_uri,
+            host_fingerprint: g.identity.public_fingerprint(),
+            control_port: g.control_port,
+            expires_unix_sec: expires_sec,
+        })
+    }
+
+    pub(crate) fn pair_android_from_qr(
+        self: &Arc<Self>,
+        qr_uri: String,
+        android_device_name: String,
+    ) -> Result<String, String> {
+        let now_sec = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let qr = QrPairingPayload::from_qr_uri(&qr_uri, now_sec).map_err(|e| e.to_string())?;
+        let host_pub = qr.decode_host_public_key().map_err(|e| e.to_string())?;
+        let psk = qr.decode_psk().map_err(|e| e.to_string())?;
+        let target_ip = qr
+            .candidate_ips
+            .first()
+            .cloned()
+            .ok_or_else(|| "QR ticket contained no host IP candidates".to_string())?;
+
+        let addr: SocketAddr = format!("{target_ip}:{}", qr.control_port)
+            .parse()
+            .map_err(|e: std::net::AddrParseError| e.to_string())?;
+
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+            .map_err(|e| format!("failed to connect to macOS host {addr}: {e}"))?;
+        let _ = stream.set_nodelay(true);
+
+        let local_id = {
+            let mut g = self.inner.lock().expect("runtime mutex");
+            g.device_name = android_device_name.clone();
+            g.identity.clone()
+        };
+
+        let mut hs = NoiseControlHandshake::new_pairing_initiator(&local_id, &psk)
+            .map_err(|e| e.to_string())?;
+        let msg1 = hs.write_message(b"").map_err(|e| e.to_string())?;
+        let init_env = ControlEnvelope {
+            seq: 1,
+            sent_mono_us: self.mono_us(),
+            payload: Some(Payload::PairInit(PairInit {
+                device_id: local_id.public_fingerprint(),
+                device_name: android_device_name,
+                noise_handshake_msg: msg1,
+                protocol_version: 1,
+            })),
+        };
+        stream
+            .write_all(&encode_framed_envelope(&init_env).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+
+        let mut rx_buf = BytesMut::with_capacity(4096);
+        let resp_env = read_next_envelope(&mut stream, &mut rx_buf)?;
+        let Payload::PairConfirm(confirm) = resp_env
+            .payload
+            .ok_or_else(|| "empty PairConfirm".to_string())?
+        else {
+            return Err("expected PairConfirm from macOS host".into());
+        };
+        hs.read_message(&confirm.noise_handshake_msg)
+            .map_err(|e| e.to_string())?;
+
+        let media_seed = generate_media_seed();
+        let msg3 = hs.write_message(&media_seed).map_err(|e| e.to_string())?;
+        let fin_env = ControlEnvelope {
+            seq: 2,
+            sent_mono_us: self.mono_us(),
+            payload: Some(Payload::PairInit(PairInit {
+                device_id: local_id.public_fingerprint(),
+                device_name: String::new(),
+                noise_handshake_msg: msg3,
+                protocol_version: 1,
+            })),
+        };
+        stream
+            .write_all(&encode_framed_envelope(&fin_env).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+
+        // Wait for macOS host SessionAck confirming UDP MediaReassembler is armed!
+        let ack_env = read_next_envelope(&mut stream, &mut rx_buf)?;
+        match ack_env.payload {
+            Some(Payload::SessionAck(ack)) if ack.accepted => {}
+            _ => return Err("macOS host rejected pairing SessionAck".into()),
+        }
+
+        let completed = hs
+            .into_completed(&media_seed, Some(&host_pub))
+            .map_err(|e| e.to_string())?;
+
+        self.install_android_sender_session(
+            stream,
+            SocketAddr::new(addr.ip(), confirm.udp_media_port as u16),
+            completed,
+            qr.host_name.clone(),
+        )?;
+
+        Ok(URL_SAFE_NO_PAD.encode(host_pub))
+    }
+
+    pub(crate) fn connect_paired_host(
+        self: &Arc<Self>,
+        host_ip: String,
+        control_port: u16,
+        host_pub_b64: String,
+        android_device_name: String,
+    ) -> Result<String, String> {
+        let host_pub = decode_exact_32(&host_pub_b64).map_err(|e| e.to_string())?;
+        let addr: SocketAddr = format!("{host_ip}:{control_port}")
+            .parse()
+            .map_err(|e: std::net::AddrParseError| e.to_string())?;
+
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+            .map_err(|e| format!("failed to connect to paired host {addr}: {e}"))?;
+        let _ = stream.set_nodelay(true);
+
+        let local_id = {
+            let mut g = self.inner.lock().expect("runtime mutex");
+            g.device_name = android_device_name.clone();
+            g.identity.clone()
+        };
+
+        let media_seed = generate_media_seed();
+        let mut hs = NoiseControlHandshake::new_ik_initiator(&local_id, &host_pub)
+            .map_err(|e| e.to_string())?;
+        let msg1 = hs.write_message(&media_seed).map_err(|e| e.to_string())?;
+        let init_env = ControlEnvelope {
+            seq: 1,
+            sent_mono_us: self.mono_us(),
+            payload: Some(Payload::PairInit(PairInit {
+                device_id: local_id.public_fingerprint(),
+                device_name: android_device_name,
+                noise_handshake_msg: msg1,
+                protocol_version: 1,
+            })),
+        };
+        stream
+            .write_all(&encode_framed_envelope(&init_env).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+
+        let mut rx_buf = BytesMut::with_capacity(4096);
+        let resp_env = read_next_envelope(&mut stream, &mut rx_buf)?;
+        let Payload::PairConfirm(confirm) = resp_env
+            .payload
+            .ok_or_else(|| "empty PairConfirm".to_string())?
+        else {
+            return Err("expected PairConfirm on IK reconnect".into());
+        };
+        hs.read_message(&confirm.noise_handshake_msg)
+            .map_err(|e| e.to_string())?;
+
+        let completed = hs
+            .into_completed(&media_seed, Some(&host_pub))
+            .map_err(|e| e.to_string())?;
+        let host_name = confirm.device_name.clone();
+
+        self.install_android_sender_session(
+            stream,
+            SocketAddr::new(addr.ip(), confirm.udp_media_port as u16),
+            completed,
+            host_name.clone(),
+        )?;
+
+        Ok(host_name)
+    }
+
+    fn install_android_sender_session(
+        self: &Arc<Self>,
+        mut stream: TcpStream,
+        peer_udp_addr: SocketAddr,
+        completed: lensbridge_crypto::CompletedHandshake,
+        host_name: String,
+    ) -> Result<(), String> {
+        let udp_socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+        let _ = configure_low_latency_udp_socket(&udp_socket);
+
+        let sealer = StatelessMediaSealer::new(
+            MediaCipherSuite::Aes256Gcm,
+            &completed.media_keys.android_to_mac_key,
+            completed.media_keys.epoch,
+            MediaDirection::AndroidToMac,
+        );
+        let opus_encoder = LowLatencyOpusEncoder::new(1, 64_000).map_err(|e| e.to_string())?;
+
+        {
+            let mut sm = self.sender_media.lock().expect("sender media mutex");
+            *sm = Some(ActiveSenderMedia {
+                peer_udp_addr,
+                udp_socket,
+                hevc_converter: BitstreamConverter::new(WireCodecId::Hevc),
+                avc_converter: BitstreamConverter::new(WireCodecId::Avc),
+                opus_encoder,
+                audio_staging_f32: Vec::with_capacity(OPUS_FRAME_SAMPLES_PER_CH * 2),
+                packetizer: MediaPacketizer::new(completed.media_keys.session_tag, sealer),
+                enable_xor_fec: true,
+            });
+        }
+
+        {
+            let mut g = self.inner.lock().expect("runtime mutex");
+            g.paired_peer_name = Some(host_name);
+            g.paired_peer_pub = Some(completed.remote_static_public);
+        }
+
+        // Spawn Android control reader thread to receive StartStream/Lens/Torch/MicroNack/PLI!
+        let rt_clone = Arc::clone(self);
+        thread::Builder::new()
+            .name("lensbridge-phone-ctrl".into())
+            .spawn(move || {
+                let mut rx_buf = BytesMut::with_capacity(8192);
+                let mut tmp = [0u8; 2048];
+                while let Ok(n) = stream.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    rx_buf.extend_from_slice(&tmp[..n]);
+                    while let Ok(Some(env)) = try_decode_framed_envelope(&mut rx_buf) {
+                        rt_clone.handle_inbound_android_command(env);
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+
+        Ok(())
+    }
+
+    fn handle_inbound_android_command(&self, env: ControlEnvelope) {
+        let Some(payload) = env.payload else {
+            return;
+        };
+        match payload {
+            Payload::MicroNack(nack) => {
+                let sm = self.sender_media.lock().expect("sender media mutex");
+                if let Some(ref active) = *sm {
+                    for pkt in active
+                        .packetizer
+                        .lookup_retransmits(&nack.missing_packet_seqs)
+                    {
+                        let _ = active.udp_socket.send_to(&pkt, active.peer_udp_addr);
+                    }
+                }
+            }
+            Payload::StartStream(s) => {
+                let spec = s.video.unwrap_or(VideoFormatSpec {
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    target_bitrate_kbps: 10_000,
+                    codec: 1,
+                    low_latency_fec: true,
+                });
+                let mut g = self.inner.lock().expect("runtime mutex");
+                g.bitrate_kbps = spec.target_bitrate_kbps;
+                g.active_lens_id = s.preferred_lens_id.clone();
+                g.active_zoom_ratio = s.zoom_ratio.max(0.5);
+                g.oled_blackout_enabled = s.oled_blackout;
+                let ev = g.exposure_ev;
+                g.android_hw_commands
+                    .push_back(FfiAndroidHardwareCommand {
+                        command_type: "start_stream".to_string(),
+                        width: spec.width,
+                        height: spec.height,
+                        fps: spec.fps,
+                        bitrate_kbps: spec.target_bitrate_kbps,
+                        use_hevc: spec.codec == 1,
+                        lens_id: s.preferred_lens_id,
+                        zoom_ratio: s.zoom_ratio.max(0.5),
+                        ev_offset: ev,
+                        flag_enabled: s.enable_audio,
+                    });
+            }
+            Payload::StopStream(s) => {
+                let mut g = self.inner.lock().expect("runtime mutex");
+                g.android_hw_commands
+                    .push_back(FfiAndroidHardwareCommand {
+                        command_type: "stop_stream".to_string(),
+                        width: 0,
+                        height: 0,
+                        fps: 0,
+                        bitrate_kbps: 0,
+                        use_hevc: true,
+                        lens_id: String::new(),
+                        zoom_ratio: 1.0,
+                        ev_offset: 0.0,
+                        flag_enabled: s.enter_armed_standby,
+                    });
+            }
+            Payload::UpdateStreamFormat(u) => {
+                if let Some(spec) = u.video {
+                    let mut g = self.inner.lock().expect("runtime mutex");
+                    g.bitrate_kbps = spec.target_bitrate_kbps;
+                    let lens = g.active_lens_id.clone();
+                    let zoom = g.active_zoom_ratio;
+                    let ev = g.exposure_ev;
+                    g.android_hw_commands
+                        .push_back(FfiAndroidHardwareCommand {
+                            command_type: "update_format".to_string(),
+                            width: spec.width,
+                            height: spec.height,
+                            fps: spec.fps,
+                            bitrate_kbps: spec.target_bitrate_kbps,
+                            use_hevc: spec.codec == 1,
+                            lens_id: lens,
+                            zoom_ratio: zoom,
+                            ev_offset: ev,
+                            flag_enabled: spec.low_latency_fec,
+                        });
+                }
+            }
+            Payload::RequestKeyframe(_) => {
+                let mut g = self.inner.lock().expect("runtime mutex");
+                g.android_hw_commands
+                    .push_back(FfiAndroidHardwareCommand {
+                        command_type: "request_keyframe".to_string(),
+                        width: 0,
+                        height: 0,
+                        fps: 0,
+                        bitrate_kbps: 0,
+                        use_hevc: true,
+                        lens_id: String::new(),
+                        zoom_ratio: 1.0,
+                        ev_offset: 0.0,
+                        flag_enabled: true,
+                    });
+            }
+            Payload::SetLens(l) => {
+                let mut g = self.inner.lock().expect("runtime mutex");
+                g.active_lens_id = l.lens_id.clone();
+                g.active_zoom_ratio = l.default_zoom_ratio.max(0.5);
+                g.android_hw_commands
+                    .push_back(FfiAndroidHardwareCommand {
+                        command_type: "set_lens".to_string(),
+                        width: 0,
+                        height: 0,
+                        fps: 0,
+                        bitrate_kbps: 0,
+                        use_hevc: true,
+                        lens_id: l.lens_id,
+                        zoom_ratio: l.default_zoom_ratio.max(0.5),
+                        ev_offset: 0.0,
+                        flag_enabled: true,
+                    });
+            }
+            Payload::SetZoomRatio(z) => {
+                let mut g = self.inner.lock().expect("runtime mutex");
+                g.active_zoom_ratio = z.zoom_ratio.max(0.5);
+                let lens = g.active_lens_id.clone();
+                g.android_hw_commands
+                    .push_back(FfiAndroidHardwareCommand {
+                        command_type: "set_zoom".to_string(),
+                        width: 0,
+                        height: 0,
+                        fps: 0,
+                        bitrate_kbps: 0,
+                        use_hevc: true,
+                        lens_id: lens,
+                        zoom_ratio: z.zoom_ratio.max(0.5),
+                        ev_offset: 0.0,
+                        flag_enabled: z.smooth_ramp,
+                    });
+            }
+            Payload::SetExposureCompensation(e) => {
+                let mut g = self.inner.lock().expect("runtime mutex");
+                g.exposure_ev = e.ev_offset;
+                g.android_hw_commands
+                    .push_back(FfiAndroidHardwareCommand {
+                        command_type: "set_exposure".to_string(),
+                        width: 0,
+                        height: 0,
+                        fps: 0,
+                        bitrate_kbps: 0,
+                        use_hevc: true,
+                        lens_id: String::new(),
+                        zoom_ratio: 1.0,
+                        ev_offset: e.ev_offset,
+                        flag_enabled: true,
+                    });
+            }
+            Payload::ToggleTorch(t) => {
+                let mut g = self.inner.lock().expect("runtime mutex");
+                g.torch_enabled = t.enabled;
+                g.android_hw_commands
+                    .push_back(FfiAndroidHardwareCommand {
+                        command_type: "toggle_torch".to_string(),
+                        width: 0,
+                        height: 0,
+                        fps: 0,
+                        bitrate_kbps: 0,
+                        use_hevc: true,
+                        lens_id: String::new(),
+                        zoom_ratio: 1.0,
+                        ev_offset: 0.0,
+                        flag_enabled: t.enabled,
+                    });
+            }
+            Payload::SetOledBlackout(b) => {
+                let mut g = self.inner.lock().expect("runtime mutex");
+                g.oled_blackout_enabled = b.enabled;
+                g.android_hw_commands
+                    .push_back(FfiAndroidHardwareCommand {
+                        command_type: "set_oled_blackout".to_string(),
+                        width: 0,
+                        height: 0,
+                        fps: 0,
+                        bitrate_kbps: 0,
+                        use_hevc: true,
+                        lens_id: String::new(),
+                        zoom_ratio: 1.0,
+                        ev_offset: 0.0,
+                        flag_enabled: b.enabled,
+                    });
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn push_android_encoded_video(
+        &self,
+        annex_b: &[u8],
+        capture_pts_us: u64,
+        is_config_flag: bool,
+        codec_is_hevc: bool,
+        rotation_quadrant: u8,
+        mirror_horizontal: bool,
+    ) -> Result<usize, String> {
+        let mut sm = self.sender_media.lock().expect("sender media mutex");
+        let Some(ref mut active) = *sm else {
+            return Ok(0);
+        };
+
+        let codec = if codec_is_hevc {
+            WireCodecId::Hevc
+        } else {
+            WireCodecId::Avc
+        };
+        let (conv_meta, wire_slice) = {
+            let conv = if codec_is_hevc {
+                &mut active.hevc_converter
+            } else {
+                &mut active.avc_converter
+            };
+            let (m, s) = conv.convert_annex_b(annex_b).map_err(|e| e.to_string())?;
+            (m, s.to_vec())
+        };
+
+        let (_fid, datagrams) = active
+            .packetizer
+            .packetize_frame(
+                OutboundFrameMeta {
+                    stream_id: StreamId::Video,
+                    codec,
+                    capture_pts_us,
+                    is_idr: conv_meta.is_idr,
+                    is_config: is_config_flag || conv_meta.is_config_only,
+                    rotation: RotationQuadrant::from_u8(rotation_quadrant),
+                    mirror_horizontal,
+                    clock_discontinuity: false,
+                    enable_xor_fec: active.enable_xor_fec,
+                },
+                &wire_slice,
+            )
+            .map_err(|e| e.to_string())?;
+
+        let count = datagrams.len();
+        let mut prev_offset_us = 0u32;
+        for dgram in datagrams {
+            let delta_us = dgram.send_offset_us.saturating_sub(prev_offset_us);
+            if delta_us >= 250 {
+                thread::sleep(Duration::from_micros(delta_us as u64));
+                prev_offset_us = dgram.send_offset_us;
+            }
+            let _ = active.udp_socket.send_to(&dgram.bytes, active.peer_udp_addr);
+        }
+        Ok(count)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn push_android_audio_f32(
+        &self,
+        pcm_f32: &[f32],
+        capture_pts_us: u64,
+    ) -> Result<(), String> {
+        let mut sm = self.sender_media.lock().expect("sender media mutex");
+        let Some(ref mut active) = *sm else {
+            return Ok(());
+        };
+        active.audio_staging_f32.extend_from_slice(pcm_f32);
+        while active.audio_staging_f32.len() >= OPUS_FRAME_SAMPLES_PER_CH {
+            let frame_pcm: Vec<f32> = active
+                .audio_staging_f32
+                .drain(0..OPUS_FRAME_SAMPLES_PER_CH)
+                .collect();
+            let opus_bytes = active
+                .opus_encoder
+                .encode_20ms_f32(&frame_pcm)
+                .map_err(|e| e.to_string())?;
+            let (_afid, dgrams) = active
+                .packetizer
+                .packetize_frame(
+                    OutboundFrameMeta {
+                        stream_id: StreamId::Audio,
+                        codec: WireCodecId::Opus,
+                        capture_pts_us,
+                        is_idr: true,
+                        is_config: false,
+                        rotation: RotationQuadrant::Deg0,
+                        mirror_horizontal: false,
+                        clock_discontinuity: false,
+                        enable_xor_fec: false,
+                    },
+                    &opus_bytes,
+                )
+                .map_err(|e| e.to_string())?;
+            for d in dgrams {
+                let _ = active.udp_socket.send_to(&d.bytes, active.peer_udp_addr);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn update_cmio_dal_demand(
+        &self,
+        active_client_count: u32,
+        requested_width: u32,
+        requested_height: u32,
+        requested_fps: u32,
+    ) {
+        let now_us = self.mono_us();
+        let mut g = self.inner.lock().expect("runtime mutex");
+        let mut demand = g.session.demand();
+        demand.cmio_client_count = active_client_count;
+        if requested_width > 0 && requested_height > 0 {
+            demand.requested_width = requested_width;
+            demand.requested_height = requested_height;
+        }
+        if requested_fps > 0 {
+            demand.requested_fps = requested_fps;
+        }
+        let cmds = g.session.on_demand_changed(demand);
+        enqueue_session_commands(&mut g, cmds, now_us);
+    }
+
+    pub(crate) fn set_companion_preview_open(&self, is_open: bool) {
+        let now_us = self.mono_us();
+        let mut g = self.inner.lock().expect("runtime mutex");
+        let mut demand = g.session.demand();
+        demand.companion_preview_open = is_open;
+        let cmds = g.session.on_demand_changed(demand);
+        enqueue_session_commands(&mut g, cmds, now_us);
+    }
+
+    pub(crate) fn enqueue_camera_control(&self, payload: Payload) {
+        let now_us = self.mono_us();
+        let mut g = self.inner.lock().expect("runtime mutex");
+        match &payload {
+            Payload::SetLens(l) => {
+                g.active_lens_id = l.lens_id.clone();
+                g.active_zoom_ratio = l.default_zoom_ratio;
+            }
+            Payload::SetZoomRatio(z) => g.active_zoom_ratio = z.zoom_ratio,
+            Payload::SetExposureCompensation(e) => g.exposure_ev = e.ev_offset,
+            Payload::ToggleTorch(t) => g.torch_enabled = t.enabled,
+            Payload::SetDeskView(d) => g.desk_view_enabled = d.enabled,
+            Payload::SetOledBlackout(b) => g.oled_blackout_enabled = b.enabled,
+            _ => {}
+        }
+        let seq = next_seq(&mut g);
+        g.control_tx_queue.push_back(ControlEnvelope {
+            seq,
+            sent_mono_us: now_us,
+            payload: Some(payload),
+        });
+    }
+
+    pub(crate) fn report_stationary_mount(&self, mounted: bool) {
+        let now_us = self.mono_us();
+        let mut g = self.inner.lock().expect("runtime mutex");
+        g.stationary_mount_active = mounted;
+        let cmds = g.session.on_stationary_mount_changed(mounted);
+        enqueue_session_commands(&mut g, cmds, now_us);
+    }
+
+    pub(crate) fn report_thermal_and_battery(
+        &self,
+        battery_percent: u32,
+        is_charging: bool,
+        thermal_level: u32,
+    ) {
+        let mut g = self.inner.lock().expect("runtime mutex");
+        g.battery_percent = battery_percent.min(100);
+        g.is_charging = is_charging;
+        g.thermal_status = match thermal_level {
+            0 => ThermalStatus::None,
+            1 => ThermalStatus::Light,
+            2 => ThermalStatus::Moderate,
+            3 => ThermalStatus::Severe,
+            _ => ThermalStatus::Critical,
+        };
+    }
+
+    pub(crate) fn drain_android_commands(&self) -> Vec<FfiAndroidHardwareCommand> {
+        let mut g = self.inner.lock().expect("runtime mutex");
+        g.android_hw_commands.drain(..).collect()
+    }
+
+    pub(crate) fn snapshot_status(&self) -> FfiSessionStatus {
+        let g = self.inner.lock().expect("runtime mutex");
+        let phase_str = match g.session.phase() {
+            SessionPhase::Idle => "idle",
+            SessionPhase::Armed => "armed",
+            SessionPhase::Negotiating => "negotiating",
+            SessionPhase::StreamingUsb => "streaming_usb",
+            SessionPhase::StreamingWifi => "streaming_wifi",
+            SessionPhase::FailoverHandover => "failover_handover",
+        };
+        let transport_str = match g.session.active_transport() {
+            TransportKind::UsbAoa => "USB AOA 2.0",
+            TransportKind::UsbAdb => "USB ADB Direct",
+            TransportKind::UsbNcm => "USB CDC-NCM",
+            TransportKind::Wifi5ghz => "Wi-Fi 5 GHz",
+            TransportKind::Wifi24ghz => "Wi-Fi 2.4 GHz",
+            TransportKind::Unspecified => {
+                if g.paired_peer_name.is_some() {
+                    "Connected LAN"
+                } else {
+                    "Standby"
+                }
+            }
+        };
+        let thermal_str = match g.thermal_status {
+            ThermalStatus::None => "nominal",
+            ThermalStatus::Light => "light",
+            ThermalStatus::Moderate => "moderate",
+            ThermalStatus::Severe => "severe",
+            ThermalStatus::Critical => "critical",
+        };
+        let demand = g.session.demand();
+        FfiSessionStatus {
+            phase: phase_str.to_string(),
+            paired_device_name: g.paired_peer_name.clone(),
+            active_transport: transport_str.to_string(),
+            cmio_consumer_count: demand.cmio_client_count,
+            requested_width: demand.requested_width,
+            requested_height: demand.requested_height,
+            requested_fps: demand.requested_fps,
+            bitrate_kbps: g.bitrate_kbps,
+            encoded_fps: g.fps,
+            rtt_us: g.rtt_us,
+            packet_loss_ppm: g.packet_loss_ppm,
+            battery_percent: g.battery_percent,
+            is_charging: g.is_charging,
+            thermal_state: thermal_str.to_string(),
+            active_lens_id: g.active_lens_id.clone(),
+            active_zoom_ratio: g.active_zoom_ratio,
+            exposure_ev: g.exposure_ev,
+            torch_enabled: g.torch_enabled,
+            desk_view_enabled: g.desk_view_enabled,
+            oled_blackout_enabled: g.oled_blackout_enabled,
+            stationary_mount_active: g.stationary_mount_active,
+        }
+    }
+
+    pub(crate) fn scan_usb_and_adb(&self) -> Vec<FfiDiscoveredPeer> {
+        let mut peers = Vec::new();
+        if let Ok(adb_list) = PureRustAdbClient::default().list_devices(Duration::from_millis(250)) {
+            for dev in adb_list {
+                if dev.state == "device" {
+                    peers.push(FfiDiscoveredPeer {
+                        device_id: dev.serial.clone(),
+                        display_name: dev.model.unwrap_or_else(|| format!("Android ({})", dev.serial)),
+                        transport: "USB ADB Direct".to_string(),
+                        endpoint: format!("adb:{}", dev.serial),
+                    });
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(usb_list) = lensbridge_transport::usb_aoa::enumerate_macos_android_usb_devices() {
+            for usb in usb_list {
+                let label = usb
+                    .product_string
+                    .clone()
+                    .unwrap_or_else(|| format!("{} Phone", usb.oem_name));
+                peers.push(FfiDiscoveredPeer {
+                    device_id: usb
+                        .serial_number
+                        .unwrap_or_else(|| format!("{:04x}:{:04x}", usb.vendor_id, usb.product_id)),
+                    display_name: label,
+                    transport: if usb.already_in_aoa_mode {
+                        "USB AOA 2.0 (Active)".to_string()
+                    } else {
+                        format!("USB ({})", usb.oem_name)
+                    },
+                    endpoint: format!("usb:{:04x}:{:04x}", usb.vendor_id, usb.product_id),
+                });
+            }
+        }
+        peers
+    }
+
+    pub(crate) fn build_ble_gatt_payload(
+        &self,
+        candidate_ips: Vec<String>,
+        mounted: bool,
+    ) -> Result<Vec<u8>, String> {
+        let g = self.inner.lock().expect("runtime mutex");
+        let ep = BleProximityEndpoint {
+            v: 1,
+            fp: g.identity.public_fingerprint(),
+            name: g.device_name.clone(),
+            ctrl_port: g.control_port,
+            udp_port: g.media_udp_port,
+            ips: candidate_ips,
+            mounted,
+        };
+        ep.to_gatt_bytes().map_err(|e| e.to_string())
+    }
+}
+
+fn next_seq(g: &mut RuntimeInner) -> u64 {
+    let s = g.next_control_seq;
+    g.next_control_seq = g.next_control_seq.wrapping_add(1);
+    s
+}
+
+fn enqueue_session_commands(g: &mut RuntimeInner, cmds: Vec<SessionCommand>, now_us: u64) {
+    for cmd in cmds {
+        let payload = match cmd {
+            SessionCommand::ConnectTransport(_) => continue,
+            SessionCommand::SendStartStream(spec) => Some(Payload::StartStream(StartStream {
+                video: Some(spec),
+                enable_audio: true,
+                preferred_lens_id: g.active_lens_id.clone(),
+                zoom_ratio: g.active_zoom_ratio,
+                oled_blackout: g.oled_blackout_enabled,
+            })),
+            SessionCommand::SendUpdateFormat(spec) => {
+                let count = g.session.demand().cmio_client_count;
+                Some(Payload::UpdateStreamFormat(UpdateStreamFormat {
+                    video: Some(spec),
+                    active_consumer_count: count,
+                }))
+            }
+            SessionCommand::SendRequestKeyframe(reason) => {
+                Some(Payload::RequestKeyframe(RequestKeyframe {
+                    last_good_frame_id: 0,
+                    reason: reason.to_string(),
+                }))
+            }
+            SessionCommand::SendStopStream {
+                enter_armed_standby,
+            } => Some(Payload::StopStream(StopStream {
+                reason: "no_active_consumers".to_string(),
+                enter_armed_standby,
+            })),
+        };
+        if let Some(p) = payload {
+            let seq = next_seq(g);
+            g.control_tx_queue.push_back(ControlEnvelope {
+                seq,
+                sent_mono_us: now_us,
+                payload: Some(p),
+            });
+        }
+    }
+}
+
+fn read_next_envelope(
+    stream: &mut TcpStream,
+    rx_buf: &mut BytesMut,
+) -> Result<ControlEnvelope, String> {
+    let mut tmp = [0u8; 2048];
+    loop {
+        if let Some(env) = try_decode_framed_envelope(rx_buf).map_err(|e| e.to_string())? {
+            return Ok(env);
+        }
+        let n = stream.read(&mut tmp).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("control stream closed during handshake".into());
+        }
+        rx_buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+/// Helper constructors for camera control Protobuf payloads invoked by `api.rs`.
+pub(crate) fn make_set_lens_payload(lens_id: String, zoom_ratio: f32) -> Payload {
+    Payload::SetLens(SetLens {
+        lens_id,
+        facing: 0,
+        default_zoom_ratio: zoom_ratio,
+    })
+}
+
+pub(crate) fn make_set_zoom_payload(zoom_ratio: f32) -> Payload {
+    Payload::SetZoomRatio(SetZoomRatio {
+        zoom_ratio,
+        smooth_ramp: true,
+    })
+}
+
+pub(crate) fn make_set_ev_payload(ev_offset: f32) -> Payload {
+    Payload::SetExposureCompensation(SetExposureCompensation { ev_offset })
+}
+
+pub(crate) fn make_toggle_torch_payload(enabled: bool) -> Payload {
+    Payload::ToggleTorch(ToggleTorch { enabled })
+}
+
+pub(crate) fn make_desk_view_payload(enabled: bool, tilt_deg: f32) -> Payload {
+    Payload::SetDeskView(SetDeskView {
+        enabled,
+        homography_tilt_deg: tilt_deg,
+        desk_zoom_scale: 1.0,
+    })
+}
+
+pub(crate) fn make_oled_blackout_payload(enabled: bool) -> Payload {
+    Payload::SetOledBlackout(SetOledBlackout { enabled })
+}

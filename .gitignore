@@ -49,7 +49,10 @@ build/
 
 # Compiled native artifacts copied into app targets
 apps/macos_app/macos/RustLibs/*.a
+apps/macos_app/macos/RustLibs/*.dylib
+apps/macos_app/macos/RustLibs/*.h
 apps/macos_app/macos/AudioDriver/build/
+apps/macos_app/macos/Resources/*.driver/
 
 # Secrets & certificates
 *.p12

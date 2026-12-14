@@ -1,7 +1,9 @@
 //! Pure-Rust 48 kHz low-latency Opus audio engine (`20 ms` frames, in-band FEC),
 //! drift-compensated SPSC ring buffer, and POSIX `shm_open` (`0644`) CoreAudio HAL bridge.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64};
+#[cfg(all(unix, not(target_os = "android")))]
+use std::sync::atomic::Ordering;
 
 use opus_pure::{Application, MAX_PACKET_BYTES, OpusDecoder, OpusEncoder, Signal};
 
@@ -191,7 +193,7 @@ impl DriftCompensatedAudioBuffer {
 
 /// macOS POSIX shared-memory (`shm_open` mode `0644`) audio producer writing decoded 48 kHz float
 /// PCM into `/lensbridge_audio_v1` for the `LensBridgeAudio.driver` CoreAudio HAL plugin.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 pub struct PosixAudioShmWriter {
     ptr: *mut AudioShmRegion,
     size: usize,
@@ -200,10 +202,10 @@ pub struct PosixAudioShmWriter {
     owns_unlink: bool,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 unsafe impl Send for PosixAudioShmWriter {}
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 impl PosixAudioShmWriter {
     /// Creates or opens `shm_name` (default [`POSIX_AUDIO_SHM_NAME`]) with permissions `0644`
     /// (`S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH`) so `_coreaudiod` can map it `O_RDONLY` while
@@ -319,7 +321,7 @@ impl PosixAudioShmWriter {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 impl Drop for PosixAudioShmWriter {
     fn drop(&mut self) {
         unsafe {

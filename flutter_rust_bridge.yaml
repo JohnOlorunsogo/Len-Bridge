@@ -1,0 +1,8 @@
+rust_input: crate::api
+rust_root: rust/lensbridge-ffi
+rust_output: rust/lensbridge-ffi/src/frb_generated.rs
+dart_root: packages/lensbridge_ffi
+dart_output: packages/lensbridge_ffi/lib/src/rust
+dart_entrypoint_class_name: LensBridgeRustLib
+dart_format_line_length: 80
+stop_on_error: true

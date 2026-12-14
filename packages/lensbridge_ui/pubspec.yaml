@@ -1,0 +1,19 @@
+name: lensbridge_ui
+description: Shared Material 3 minimalist design system and accessible Continuity controls for LensBridge.
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.10.0
+  flutter: ">=3.24.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  lensbridge_ffi:
+    path: ../lensbridge_ffi
+
+dev_dependencies:
+  flutter_lints: ^5.0.0
+  flutter_test:
+    sdk: flutter

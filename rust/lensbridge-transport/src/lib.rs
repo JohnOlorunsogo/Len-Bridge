@@ -54,8 +54,10 @@ mod tests {
 
     use crate::audio::{
         DriftCompensatedAudioBuffer, LowLatencyOpusDecoder, LowLatencyOpusEncoder,
-        OPUS_FRAME_SAMPLES_PER_CH, PosixAudioShmWriter,
+        OPUS_FRAME_SAMPLES_PER_CH,
     };
+    #[cfg(all(unix, not(target_os = "android")))]
+    use crate::audio::PosixAudioShmWriter;
     use crate::bitstream::{BitstreamConverter, unpack_video_access_unit};
     use crate::header::{
         MAX_MEDIA_DATAGRAM_BYTES, MEDIA_HEADER_BYTES, MEDIA_WIRE_VERSION, MediaPacketHeader,
