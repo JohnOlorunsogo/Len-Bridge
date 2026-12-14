@@ -1,0 +1,365 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:lensbridge_ffi/lensbridge_ffi.dart';
+import 'package:logging/logging.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../services/macos_native_channel.dart';
+
+/// Immutable UI & session state of the LensBridge macOS Studio & Menu Bar app.
+@immutable
+class MacStudioState {
+  /// Creates an immutable [MacStudioState].
+  const MacStudioState({
+    this.initialized = false,
+    this.previewTextureId = -1,
+    this.hostFingerprint = 'initializing',
+    this.telemetry = const TelemetrySnapshot(),
+    this.effects = const VideoEffectsConfig(),
+    this.integrationStatus = const MacSystemIntegrationStatus(),
+    this.qrTicket,
+    this.usbDevices = const <DiscoveredPeer>[],
+    this.diagnosticFeedEnabled = false,
+    this.compactWindowMode = false,
+    this.statusBanner,
+  });
+
+  /// Whether node initialization has completed.
+  final bool initialized;
+
+  /// Registered zero-copy `FlutterTexture` ID (`-1` before first frame).
+  final int previewTextureId;
+
+  /// 8-hex-character SHA-256 fingerprint of this Mac's X25519 static key.
+  final String hostFingerprint;
+
+  /// Live Continuity session and hardware telemetry snapshot.
+  final TelemetrySnapshot telemetry;
+
+  /// Mac-side Apple Neural Engine & Metal Continuity effects configuration.
+  final VideoEffectsConfig effects;
+
+  /// System Extension (`CMIOExtension`) and CoreAudio HAL status.
+  final MacSystemIntegrationStatus integrationStatus;
+
+  /// Active 5-minute `Noise_XXpsk3` QR pairing ticket.
+  final QrPairingTicket? qrTicket;
+
+  /// Attached Samsung, Redmi, Pixel, or other Android USB/ADB devices.
+  final List<DiscoveredPeer> usbDevices;
+
+  /// Whether the synthetic 30fps `IOSurface` diagnostic pattern is running.
+  final bool diagnosticFeedEnabled;
+
+  /// Whether the app is currently sized as a compact Menu Bar control panel.
+  final bool compactWindowMode;
+
+  /// Optional transient status message displayed in onboarding/pairing banners.
+  final String? statusBanner;
+
+  /// Returns a copy with selected fields replaced.
+  MacStudioState copyWith({
+    bool? initialized,
+    int? previewTextureId,
+    String? hostFingerprint,
+    TelemetrySnapshot? telemetry,
+    VideoEffectsConfig? effects,
+    MacSystemIntegrationStatus? integrationStatus,
+    QrPairingTicket? qrTicket,
+    List<DiscoveredPeer>? usbDevices,
+    bool? diagnosticFeedEnabled,
+    bool? compactWindowMode,
+    String? statusBanner,
+  }) => MacStudioState(
+    initialized: initialized ?? this.initialized,
+    previewTextureId: previewTextureId ?? this.previewTextureId,
+    hostFingerprint: hostFingerprint ?? this.hostFingerprint,
+    telemetry: telemetry ?? this.telemetry,
+    effects: effects ?? this.effects,
+    integrationStatus: integrationStatus ?? this.integrationStatus,
+    qrTicket: qrTicket ?? this.qrTicket,
+    usbDevices: usbDevices ?? this.usbDevices,
+    diagnosticFeedEnabled: diagnosticFeedEnabled ?? this.diagnosticFeedEnabled,
+    compactWindowMode: compactWindowMode ?? this.compactWindowMode,
+    statusBanner: statusBanner ?? this.statusBanner,
+  );
+}
+
+/// Provides the active [BridgeControllerClient] (overridable in widget tests).
+final Provider<BridgeControllerClient> bridgeClientProvider =
+    Provider<BridgeControllerClient>((Ref ref) => RustBridgeControllerClient());
+
+/// Provides the active [MacNativeHostClient] (overridable in widget tests).
+final Provider<MacNativeHostClient> macNativeClientProvider =
+    Provider<MacNativeHostClient>(
+      (Ref ref) => MethodChannelMacNativeHostClient(),
+    );
+
+/// Provides the Keychain-backed [SecureKeyVault] (overridable in widget tests).
+final Provider<SecureKeyVault> secureKeyVaultProvider =
+    Provider<SecureKeyVault>((Ref ref) => const FlutterSecureKeyVault());
+
+/// Whether periodic background telemetry polling is enabled (disabled in
+/// deterministic `testWidgets` to avoid pending timer assertions).
+final Provider<bool> enableTelemetryTimerProvider = Provider<bool>(
+  (Ref ref) => true,
+);
+
+/// Manual Riverpod v3 [NotifierProvider] managing macOS Studio state.
+final NotifierProvider<MacStudioController, MacStudioState> macStudioProvider =
+    NotifierProvider<MacStudioController, MacStudioState>(
+      MacStudioController.new,
+    );
+
+/// Business-logic controller coordinating Rust control FFI, Swift media
+/// effects, Keychain X25519 keys, and System Extension lifecycle.
+class MacStudioController extends Notifier<MacStudioState> {
+  static final Logger _log = Logger('MacStudioController');
+  static const String _keyPriv = 'lensbridge_mac_x25519_priv_v1';
+  static const String _keyPub = 'lensbridge_mac_x25519_pub_v1';
+  static const String _prefEffects = 'lensbridge_mac_effects_v1';
+
+  Timer? _pollTimer;
+  StreamSubscription<String>? _extSub;
+
+  @override
+  MacStudioState build() {
+    ref.onDispose(() {
+      _pollTimer?.cancel();
+      unawaited(_extSub?.cancel());
+    });
+    final bridge = ref.watch(bridgeClientProvider);
+    final initialTelemetry = bridge.readTelemetry();
+    Future<void>.microtask(_bootstrapAsync);
+    return MacStudioState(telemetry: initialTelemetry);
+  }
+
+  Future<void> _bootstrapAsync() async {
+    final bridge = ref.read(bridgeClientProvider);
+    final native = ref.read(macNativeClientProvider);
+    final vault = ref.read(secureKeyVaultProvider);
+
+    bridge.setCompanionPreviewOpen(isOpen: true);
+
+    final savedPriv = await vault.readSecret(_keyPriv);
+    final savedPub = await vault.readSecret(_keyPub);
+    final hostName = _resolveLocalHostName();
+
+    final identity = await bridge.initNode(
+      deviceName: hostName,
+      persistedPrivB64: savedPriv,
+      persistedPubB64: savedPub,
+      startHostListeners: true,
+    );
+    await vault.writeSecret(_keyPriv, identity.privateKeyB64);
+    await vault.writeSecret(_keyPub, identity.publicKeyB64);
+
+    final savedEffects = await _loadPersistedEffects();
+    await native.updateContinuityEffects(savedEffects);
+
+    final texId = await native.getPreviewTextureId();
+    final integration = await native.getSystemIntegrationStatus();
+    final qr = bridge.createQrTicket(integration.localIpv4Addresses);
+    final usb = await bridge.scanUsbAndAdbDevices();
+    final snap = bridge.readTelemetry();
+
+    await _extSub?.cancel();
+    _extSub = native.extensionStatusUpdates.listen((String nextStatus) {
+      state = state.copyWith(
+        integrationStatus: state.integrationStatus.copyWith(
+          cameraExtensionStatus: nextStatus,
+        ),
+      );
+    });
+
+    state = state.copyWith(
+      initialized: true,
+      previewTextureId: texId,
+      hostFingerprint: identity.publicFingerprint,
+      telemetry: snap,
+      effects: savedEffects,
+      integrationStatus: integration,
+      qrTicket: qr,
+      usbDevices: usb,
+    );
+
+    await _syncMenuBarSummary(snap);
+
+    if (ref.read(enableTelemetryTimerProvider)) {
+      _pollTimer?.cancel();
+      _pollTimer = Timer.periodic(
+        const Duration(milliseconds: 500),
+        (_) => refreshTelemetry(),
+      );
+    }
+    _log.info('LensBridge macOS Studio initialized (${identity.controlPort})');
+  }
+
+  String _resolveLocalHostName() {
+    try {
+      final raw = Platform.localHostname;
+      return raw.isEmpty ? 'MacBook Studio' : raw;
+    } on Exception {
+      return 'MacBook Studio';
+    }
+  }
+
+  Future<VideoEffectsConfig> _loadPersistedEffects() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_prefEffects);
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw) as Map<String, Object?>;
+        return VideoEffectsConfig.fromJson(decoded);
+      }
+    } on Exception {
+      // Ignore missing SharedPreferences plugin in isolated tests.
+    }
+    return const VideoEffectsConfig();
+  }
+
+  Future<void> _persistEffects(VideoEffectsConfig next) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_prefEffects, jsonEncode(next.toJson()));
+    } on Exception {
+      // Non-fatal in widget tests without SharedPreferences mock.
+    }
+  }
+
+  Future<void> _syncMenuBarSummary(TelemetrySnapshot snap) async {
+    final peer = snap.pairedDeviceName ?? 'No Phone Connected';
+    final summary = snap.phase.isStreaming
+        ? 'LensBridge · $peer (${snap.transport.label})'
+        : 'LensBridge · Standby ($peer)';
+    await ref
+        .read(macNativeClientProvider)
+        .updateMenuBarStatus(
+          summary: summary,
+          isStreaming: snap.phase.isStreaming,
+        );
+  }
+
+  /// Polls the latest Continuity session & telemetry snapshot from Rust.
+  void refreshTelemetry() {
+    final snap = ref.read(bridgeClientProvider).readTelemetry();
+    if (snap != state.telemetry) {
+      state = state.copyWith(telemetry: snap);
+      unawaited(_syncMenuBarSummary(snap));
+    }
+  }
+
+  /// Re-scans attached Samsung, Redmi, and Android USB/ADB devices.
+  Future<void> refreshUsbDevices() async {
+    final devices = await ref.read(bridgeClientProvider).scanUsbAndAdbDevices();
+    final integration = await ref
+        .read(macNativeClientProvider)
+        .getSystemIntegrationStatus();
+    state = state.copyWith(usbDevices: devices, integrationStatus: integration);
+  }
+
+  /// Generates a fresh 5-minute `Noise_XXpsk3` QR pairing ticket.
+  void regenerateQrTicket() {
+    final ips = state.integrationStatus.localIpv4Addresses;
+    final ticket = ref.read(bridgeClientProvider).createQrTicket(ips);
+    state = state.copyWith(
+      qrTicket: ticket,
+      statusBanner: 'Generated fresh 5-minute encrypted QR pairing ticket.',
+    );
+  }
+
+  /// Switches the active optical lens (`0.5x`, `1x`, `2x`, `3x`).
+  void selectOpticalLens(CameraLensInfo lens) {
+    final bridge = ref.read(bridgeClientProvider);
+    bridge.selectLens(lens);
+    state = state.copyWith(telemetry: bridge.readTelemetry());
+  }
+
+  /// Adjusts camera exposure compensation (`-2.0 .. +2.0 EV`).
+  void setExposureEv(double evOffset) {
+    final clamped = evOffset.clamp(-2.0, 2.0);
+    final bridge = ref.read(bridgeClientProvider);
+    bridge.setExposureEv(clamped);
+    state = state.copyWith(telemetry: bridge.readTelemetry());
+  }
+
+  /// Toggles the Android phone's rear LED flash torch.
+  void toggleTorch() {
+    final bridge = ref.read(bridgeClientProvider);
+    final next = !state.telemetry.torchEnabled;
+    bridge.setTorchEnabled(enabled: next);
+    state = state.copyWith(telemetry: bridge.readTelemetry());
+  }
+
+  /// Remotely toggles `#000000` OLED Blackout Dock mode on the Android phone.
+  void toggleOledBlackout() {
+    final bridge = ref.read(bridgeClientProvider);
+    final next = !state.telemetry.oledBlackoutEnabled;
+    bridge.setOledBlackout(enabled: next);
+    state = state.copyWith(telemetry: bridge.readTelemetry());
+  }
+
+  /// Updates Mac-side Apple Neural Engine / Metal Continuity video effects.
+  Future<void> updateEffects(VideoEffectsConfig next) async {
+    final prevDeskView = state.effects.deskView;
+    final prevTilt = state.effects.deskViewTiltDeg;
+    state = state.copyWith(effects: next);
+
+    final bridge = ref.read(bridgeClientProvider);
+    if (next.deskView != prevDeskView ||
+        (next.deskView && next.deskViewTiltDeg != prevTilt)) {
+      bridge.setDeskView(enabled: next.deskView, tiltDeg: next.deskViewTiltDeg);
+      state = state.copyWith(telemetry: bridge.readTelemetry());
+    }
+
+    await ref.read(macNativeClientProvider).updateContinuityEffects(next);
+    await _persistEffects(next);
+  }
+
+  /// Requests `sysextd` activation for `LensBridge CameraExtension`.
+  Future<void> activateCameraExtension() async {
+    final native = ref.read(macNativeClientProvider);
+    final msg = await native.activateCameraExtension();
+    final integration = await native.getSystemIntegrationStatus();
+    state = state.copyWith(integrationStatus: integration, statusBanner: msg);
+  }
+
+  /// Opens macOS System Settings -> Login Items & Extensions.
+  Future<void> openExtensionSettings() =>
+      ref.read(macNativeClientProvider).openSystemExtensionSettings();
+
+  /// Installs the optional `LensBridgeAudio.driver` CoreAudio HAL virtual mic.
+  Future<void> installVirtualMicrophone() async {
+    final native = ref.read(macNativeClientProvider);
+    final (_, msg) = await native.installVirtualMicrophoneDriver();
+    final integration = await native.getSystemIntegrationStatus();
+    state = state.copyWith(integrationStatus: integration, statusBanner: msg);
+  }
+
+  /// Toggles the 30fps `IOSurface` diagnostic pattern into local preview &
+  /// `CMIOExtension` Sink.
+  Future<void> toggleDiagnosticPattern() async {
+    final next = !state.diagnosticFeedEnabled;
+    await ref
+        .read(macNativeClientProvider)
+        .setDiagnosticTestPattern(enabled: next);
+    state = state.copyWith(
+      diagnosticFeedEnabled: next,
+      statusBanner: next
+          ? 'Streaming 30fps IOSurface diagnostic feed to LensBridge Camera.'
+          : 'Stopped diagnostic studio feed.',
+    );
+  }
+
+  /// Toggles between full Studio window layout and compact Menu Bar sizing.
+  Future<void> setCompactWindowMode({required bool compact}) async {
+    state = state.copyWith(compactWindowMode: compact);
+    await ref
+        .read(macNativeClientProvider)
+        .setCompactWindowMode(compact: compact);
+  }
+}

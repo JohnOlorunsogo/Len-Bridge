@@ -15,6 +15,9 @@ final class LensBridgeHostCoordinator: NSObject, OSSystemExtensionRequestDelegat
   static let cameraExtensionBundleId = "com.tekskillz.lensbridge.cameraextension"
   static let installedAudioHalPath = "/Library/Audio/Plug-Ins/HAL/LensBridgeAudio.driver"
 
+  private weak var hostWindow: NSWindow?
+  private var statusItem: NSStatusItem?
+  private var statusSummaryMenuItem: NSMenuItem?
   private var methodChannel: FlutterMethodChannel?
   private var previewBridge: PreviewTextureBridge?
   private let frameProcessor = FrameProcessorPipeline()
@@ -28,6 +31,9 @@ final class LensBridgeHostCoordinator: NSObject, OSSystemExtensionRequestDelegat
   private var pendingActivationResult: FlutterResult?
 
   func attach(to flutterViewController: FlutterViewController) {
+    self.hostWindow = flutterViewController.view.window
+    setupMenuBarStatusItem()
+
     let registrar = flutterViewController.registrar(forPlugin: "LensBridgeHostCoordinator")
     let preview = PreviewTextureBridge(textureRegistry: registrar.textures)
     self.previewBridge = preview
@@ -132,9 +138,128 @@ final class LensBridgeHostCoordinator: NSObject, OSSystemExtensionRequestDelegat
       }
       result(true)
 
+    case "updateMenuBarStatus":
+      if let args = call.arguments as? [String: Any] {
+        let label = args["summary"] as? String ?? "LensBridge Standby"
+        let isStreaming = args["isStreaming"] as? Bool ?? false
+        updateMenuBarDisplay(summary: label, isStreaming: isStreaming)
+      }
+      result(true)
+
+    case "setCompactWindowMode":
+      let compact = (call.arguments as? Bool) ?? false
+      applyWindowLayout(compact: compact)
+      result(true)
+
     default:
       result(FlutterMethodNotImplemented)
     }
+  }
+
+  // MARK: - Native AppKit macOS Menu Bar Status Item
+
+  private func setupMenuBarStatusItem() {
+    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    if let button = item.button {
+      button.image = NSImage(
+        systemSymbolName: "video.fill",
+        accessibilityDescription: "LensBridge Continuity Camera"
+      )
+      button.imagePosition = .imageLeading
+      button.title = ""
+    }
+
+    let menu = NSMenu()
+    let summary = NSMenuItem(title: "LensBridge · Standby", action: nil, keyEquivalent: "")
+    summary.isEnabled = false
+    menu.addItem(summary)
+    self.statusSummaryMenuItem = summary
+    menu.addItem(.separator())
+
+    let openStudio = NSMenuItem(
+      title: "Open LensBridge Studio",
+      action: #selector(handleMenuOpenStudio),
+      keyEquivalent: "1"
+    )
+    openStudio.target = self
+    menu.addItem(openStudio)
+
+    let openPopover = NSMenuItem(
+      title: "Compact Menu Bar Controls",
+      action: #selector(handleMenuCompactControls),
+      keyEquivalent: "2"
+    )
+    openPopover.target = self
+    menu.addItem(openPopover)
+
+    let openPairing = NSMenuItem(
+      title: "Pair Android Phone…",
+      action: #selector(handleMenuPairPhone),
+      keyEquivalent: "p"
+    )
+    openPairing.target = self
+    menu.addItem(openPairing)
+
+    menu.addItem(.separator())
+    let quitItem = NSMenuItem(
+      title: "Quit LensBridge",
+      action: #selector(handleMenuQuit),
+      keyEquivalent: "q"
+    )
+    quitItem.target = self
+    menu.addItem(quitItem)
+
+    item.menu = menu
+    self.statusItem = item
+  }
+
+  private func updateMenuBarDisplay(summary: String, isStreaming: Bool) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.statusSummaryMenuItem?.title = summary
+      if let button = self.statusItem?.button {
+        let symbolName = isStreaming ? "video.badge.checkmark" : "video.fill"
+        button.image = NSImage(
+          systemSymbolName: symbolName,
+          accessibilityDescription: summary
+        )
+        button.title = isStreaming ? " Live" : ""
+      }
+    }
+  }
+
+  private func applyWindowLayout(compact: Bool) {
+    DispatchQueue.main.async { [weak self] in
+      guard let win = self?.hostWindow ?? NSApp.windows.first else { return }
+      let targetSize = compact ? NSSize(width: 440, height: 640) : NSSize(width: 1020, height: 700)
+      var frame = win.frame
+      let dy = targetSize.height - frame.size.height
+      frame.origin.y -= dy
+      frame.size = targetSize
+      win.setFrame(frame, display: true, animate: true)
+      win.level = compact ? .floating : .normal
+      win.makeKeyAndOrderFront(nil)
+      NSApp.activate(ignoringOtherApps: true)
+    }
+  }
+
+  @objc private func handleMenuOpenStudio() {
+    applyWindowLayout(compact: false)
+    methodChannel?.invokeMethod("onMenuBarNavigate", arguments: "/")
+  }
+
+  @objc private func handleMenuCompactControls() {
+    applyWindowLayout(compact: true)
+    methodChannel?.invokeMethod("onMenuBarNavigate", arguments: "/popover")
+  }
+
+  @objc private func handleMenuPairPhone() {
+    applyWindowLayout(compact: false)
+    methodChannel?.invokeMethod("onMenuBarNavigate", arguments: "/pairing")
+  }
+
+  @objc private func handleMenuQuit() {
+    NSApp.terminate(nil)
   }
 
   private func refreshExtensionPresenceStatus() {
