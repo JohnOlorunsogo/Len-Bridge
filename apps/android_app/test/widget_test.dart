@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:android_app/src/android_companion_app.dart';
 import 'package:android_app/src/features/pairing/qr_pair_screen.dart';
 import 'package:android_app/src/services/android_native_channel.dart';
@@ -116,6 +118,53 @@ void main() {
       await tester.pumpAndSettle();
       expect(native.blackoutWindowEnabled, isFalse);
       expect(find.text('OLED Blackout Dock'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'persists real Mac LAN IP and control port from QR ticket and shows Reconnect when standby',
+    (WidgetTester tester) async {
+      await tester.binding.setSurfaceSize(const Size(430, 932));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final bridge = FakeBridgeControllerClient(
+        snapshot: const TelemetrySnapshot(phase: ContinuityPhase.idle),
+      );
+      final native = FakeAndroidNativeClient();
+      final vault = InMemoryAndroidSecureVault();
+
+      await tester.pumpWidget(
+        buildTestApp(
+          bridge: bridge,
+          native: native,
+          vault: vault,
+          initialRoute: '/pair',
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final payload = jsonEncode(<String, Object>{
+        'v': 1,
+        'host_name': 'Johns-MacBook-Pro',
+        'control_port': 55519,
+        'candidate_ips': <String>['169.254.1.5', '192.168.1.42', '127.0.0.1'],
+      });
+      final encoded = base64Url.encode(utf8.encode(payload)).replaceAll('=', '');
+      await tester.enterText(
+        find.byType(TextField),
+        'lensbridge://pair?d=$encoded',
+      );
+      await tester.tap(find.text('Verify & Pair Mac'));
+      await tester.pumpAndSettle();
+
+      final savedRaw = await vault.read('lensbridge_pinned_mac_json_v1');
+      expect(savedRaw, isNotNull);
+      final pinned = PairedDevice.fromJsonString(savedRaw!);
+      expect(pinned.lastHostIp, '192.168.1.42');
+      expect(pinned.controlPort, 55519);
+
+      // On returning to the viewfinder in Armed standby, Reconnect must be available.
+      expect(find.text('Reconnect'), findsOneWidget);
     },
   );
 

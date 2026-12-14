@@ -45,7 +45,11 @@ class AndroidViewfinderScreen extends ConsumerWidget {
               _TopAppHeader(
                 deviceModel: devStatus.deviceModel,
                 pinnedMacName: pinnedMac?.name ?? telemetry.pairedDeviceName,
+                phase: telemetry.phase,
                 stationaryMounted: devStatus.stationaryMounted,
+                canReconnect: pinnedMac != null && !telemetry.phase.isStreaming,
+                onReconnect: () =>
+                    unawaited(ctrl.reconnectPinnedMac(userInitiated: true)),
                 onOpenPair: () => context.go('/pair'),
                 onOpenSetup: () => context.go('/setup'),
               ),
@@ -116,23 +120,35 @@ class _TopAppHeader extends StatelessWidget {
   const _TopAppHeader({
     required this.deviceModel,
     required this.pinnedMacName,
+    required this.phase,
     required this.stationaryMounted,
+    required this.canReconnect,
+    required this.onReconnect,
     required this.onOpenPair,
     required this.onOpenSetup,
   });
 
   final String deviceModel;
   final String? pinnedMacName;
+  final ContinuityPhase phase;
   final bool stationaryMounted;
+  final bool canReconnect;
+  final VoidCallback onReconnect;
   final VoidCallback onOpenPair;
   final VoidCallback onOpenSetup;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final hostSummary = pinnedMacName != null
-        ? 'Linked to $pinnedMacName'
-        : 'Not paired with a Mac yet';
+    final hostSummary = switch ((pinnedMacName, phase)) {
+      (final String name, ContinuityPhase.streamingUsb) ||
+      (final String name, ContinuityPhase.streamingWifi) ||
+      (final String name, ContinuityPhase.failoverHandover) =>
+        'Live with $name',
+      (final String name, ContinuityPhase.armed) => 'Connected to $name (Standby)',
+      (final String name, _) => 'Linked to $name (Disconnected)',
+      (null, _) => 'Not paired with a Mac yet',
+    };
     final mountBadge = stationaryMounted ? ' · Lid Mounted' : '';
 
     return Wrap(
@@ -162,6 +178,13 @@ class _TopAppHeader extends StatelessWidget {
           spacing: LensBridgeSpacing.sm,
           runSpacing: LensBridgeSpacing.sm,
           children: <Widget>[
+            if (canReconnect)
+              _PhoneActionButton(
+                icon: Icons.link_rounded,
+                label: 'Reconnect',
+                primary: true,
+                onTap: onReconnect,
+              ),
             _PhoneActionButton(
               icon: Icons.qr_code_scanner_rounded,
               label: 'Pair Mac',

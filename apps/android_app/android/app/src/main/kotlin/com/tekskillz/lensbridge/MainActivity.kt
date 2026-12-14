@@ -43,6 +43,18 @@ class MainActivity : FlutterActivity() {
     private var surfaceProducer: TextureRegistry.SurfaceProducer? = null
     private var cameraPipeline: CameraEncoderPipeline? = null
     private var audioPipeline: AudioCapturePipeline? = null
+    private var pendingStartStreamParams: PendingStartStream? = null
+
+    private data class PendingStartStream(
+        val width: Int,
+        val height: Int,
+        val fps: Int,
+        val bitrateKbps: Int,
+        val useHevc: Boolean,
+        val lensId: String,
+        val zoom: Float,
+        val enableAudio: Boolean,
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -187,11 +199,6 @@ class MainActivity : FlutterActivity() {
         val cam = cameraPipeline ?: return
         when (cmdType) {
             "start_stream", "update_format" -> {
-                if (!hasPermission(Manifest.permission.CAMERA)) {
-                    requestRequiredPermissions()
-                    return
-                }
-                startForegroundCompat(Intent(this, CameraStreamService::class.java))
                 val width = call.argument<Int>("width") ?: 1920
                 val height = call.argument<Int>("height") ?: 1080
                 val fps = call.argument<Int>("fps") ?: 60
@@ -201,26 +208,36 @@ class MainActivity : FlutterActivity() {
                 val zoom = (call.argument<Double>("zoomRatio") ?: 1.0).toFloat()
                 val enableAudio = call.argument<Boolean>("flagEnabled") ?: true
 
-                surfaceProducer?.setSize(width.coerceAtMost(1920), height.coerceAtMost(1080))
-                cam.setPreviewSurface(surfaceProducer?.surface)
-                cam.startOrReconfigure(
+                if (!hasPermission(Manifest.permission.CAMERA)) {
+                    pendingStartStreamParams = PendingStartStream(
+                        width = width,
+                        height = height,
+                        fps = fps,
+                        bitrateKbps = bitrateKbps,
+                        useHevc = useHevc,
+                        lensId = lensId,
+                        zoom = zoom,
+                        enableAudio = enableAudio && cmdType == "start_stream",
+                    )
+                    requestRequiredPermissions()
+                    return
+                }
+                pendingStartStreamParams = null
+                startCameraAndAudioPipeline(
+                    cam = cam,
                     width = width,
                     height = height,
                     fps = fps,
                     bitrateKbps = bitrateKbps,
                     useHevc = useHevc,
-                    cameraId = lensId,
-                    zoomRatio = zoom,
+                    lensId = lensId,
+                    zoom = zoom,
+                    startAudio = cmdType == "start_stream" && enableAudio,
                 )
-                if (cmdType == "start_stream" &&
-                    enableAudio &&
-                    hasPermission(Manifest.permission.RECORD_AUDIO)
-                ) {
-                    audioPipeline?.start()
-                }
             }
 
             "stop_stream" -> {
+                pendingStartStreamParams = null
                 audioPipeline?.stop()
                 cam.stop()
                 stopService(Intent(this, CameraStreamService::class.java))
@@ -249,6 +266,58 @@ class MainActivity : FlutterActivity() {
                 applyOledBlackoutBrightness(on)
                 cam.setOledBlackout(on)
             }
+        }
+    }
+
+    private fun startCameraAndAudioPipeline(
+        cam: CameraEncoderPipeline,
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateKbps: Int,
+        useHevc: Boolean,
+        lensId: String,
+        zoom: Float,
+        startAudio: Boolean,
+    ) {
+        startForegroundCompat(Intent(this, CameraStreamService::class.java))
+        surfaceProducer?.setSize(width.coerceAtMost(1920), height.coerceAtMost(1080))
+        cam.setPreviewSurface(surfaceProducer?.surface)
+        cam.startOrReconfigure(
+            width = width,
+            height = height,
+            fps = fps,
+            bitrateKbps = bitrateKbps,
+            useHevc = useHevc,
+            cameraId = lensId,
+            zoomRatio = zoom,
+        )
+        if (startAudio && hasPermission(Manifest.permission.RECORD_AUDIO)) {
+            audioPipeline?.start()
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_MEDIA_PERMISSIONS && hasPermission(Manifest.permission.CAMERA)) {
+            val pending = pendingStartStreamParams ?: return
+            val cam = cameraPipeline ?: return
+            pendingStartStreamParams = null
+            startCameraAndAudioPipeline(
+                cam = cam,
+                width = pending.width,
+                height = pending.height,
+                fps = pending.fps,
+                bitrateKbps = pending.bitrateKbps,
+                useHevc = pending.useHevc,
+                lensId = pending.lensId,
+                zoom = pending.zoom,
+                startAudio = pending.enableAudio,
+            )
         }
     }
 

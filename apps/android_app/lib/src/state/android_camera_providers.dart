@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -288,14 +289,15 @@ class AndroidCameraController extends Notifier<AndroidCompanionState> {
         qrUri: trimmed,
         androidDeviceName: state.deviceStatus.deviceModel,
       );
+      final qrMeta = _extractQrEndpointMetadata(trimmed);
       final snap = bridge.readTelemetry();
       final pinned = PairedDevice(
         id: hostPubB64.substring(0, hostPubB64.length.clamp(0, 8)),
-        name: snap.pairedDeviceName ?? 'MacBook Studio',
+        name: snap.pairedDeviceName ?? qrMeta.hostName ?? 'MacBook Studio',
         publicKeyB64: hostPubB64,
         fingerprint: hostPubB64.substring(0, hostPubB64.length.clamp(0, 8)),
-        lastHostIp: '127.0.0.1',
-        controlPort: 55501,
+        lastHostIp: qrMeta.hostIp,
+        controlPort: qrMeta.controlPort,
         manufacturer: 'Apple',
         model: 'Mac',
       );
@@ -316,11 +318,46 @@ class AndroidCameraController extends Notifier<AndroidCompanionState> {
     }
   }
 
+  /// Extracts host IP, control port, and host name from a `lensbridge://pair?d=...` URI.
+  static ({String hostIp, int controlPort, String? hostName})
+  _extractQrEndpointMetadata(String qrUri) {
+    try {
+      final parsed = Uri.tryParse(qrUri);
+      final encoded = parsed?.queryParameters['d'];
+      if (encoded != null && encoded.isNotEmpty) {
+        final padded = base64Url.normalize(encoded);
+        final decoded = utf8.decode(base64Url.decode(padded));
+        final json = jsonDecode(decoded) as Map<String, Object?>;
+        final ips = (json['candidate_ips'] as List<Object?>? ?? const <Object?>[])
+            .whereType<String>()
+            .where((String ip) => ip.isNotEmpty)
+            .toList(growable: false);
+        final preferredIp = ips.firstWhere(
+          (String ip) => !ip.startsWith('127.') && !ip.startsWith('169.254.'),
+          orElse: () => ips.isNotEmpty ? ips.first : '127.0.0.1',
+        );
+        final port = (json['control_port'] as num?)?.toInt() ?? 55501;
+        final hostName = json['host_name'] as String?;
+        return (hostIp: preferredIp, controlPort: port, hostName: hostName);
+      }
+    } on Exception {
+      // Fall back to defaults for synthetic test URIs.
+    }
+    return (hostIp: '127.0.0.1', controlPort: 55501, hostName: null);
+  }
+
   /// Performs 1-RTT `Noise_IK` trusted reconnect to the pinned macOS host.
-  Future<void> reconnectPinnedMac() async {
+  Future<void> reconnectPinnedMac({bool userInitiated = false}) async {
     final pinned = state.pinnedMac;
     if (pinned == null) {
       return;
+    }
+    if (userInitiated) {
+      state = state.copyWith(
+        pairingBusy: true,
+        statusMessage:
+            'Reconnecting to ${pinned.name} (${pinned.lastHostIp}:${pinned.controlPort})…',
+      );
     }
     final bridge = ref.read(androidBridgeClientProvider);
     try {
@@ -331,11 +368,18 @@ class AndroidCameraController extends Notifier<AndroidCompanionState> {
         androidDeviceName: state.deviceStatus.deviceModel,
       );
       state = state.copyWith(
+        pairingBusy: false,
         telemetry: bridge.readTelemetry(),
         statusMessage: 'Connected to $hostName (1-RTT Noise_IK).',
       );
-    } on Exception {
-      // Host may be asleep or on USB AOA standby; stay armed silently.
+    } on Exception catch (e) {
+      if (userInitiated) {
+        state = state.copyWith(
+          pairingBusy: false,
+          statusMessage:
+              'Could not reach ${pinned.name} (${pinned.lastHostIp}): $e',
+        );
+      }
     }
   }
 
