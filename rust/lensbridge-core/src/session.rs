@@ -45,6 +45,8 @@ pub struct ContinuitySessionMachine {
     paired_device_id: Option<String>,
     active_candidate: Option<TransportCandidate>,
     backup_wifi_candidate: Option<TransportCandidate>,
+    override_transport: Option<TransportKind>,
+    control_link_connected: bool,
     demand: ConsumerDemand,
     stationary_mount_detected: bool,
     governor: StreamAbrGovernor,
@@ -64,6 +66,8 @@ impl ContinuitySessionMachine {
             paired_device_id: None,
             active_candidate: None,
             backup_wifi_candidate: None,
+            override_transport: None,
+            control_link_connected: false,
             demand: ConsumerDemand::default(),
             stationary_mount_detected: false,
             governor: StreamAbrGovernor::default(),
@@ -79,7 +83,19 @@ impl ContinuitySessionMachine {
     pub fn active_transport(&self) -> TransportKind {
         self.active_candidate
             .as_ref()
-            .map_or(TransportKind::Unspecified, |c| c.transport)
+            .map(|c| c.transport)
+            .or(self.override_transport)
+            .unwrap_or(TransportKind::Unspecified)
+    }
+
+    /// Returns `true` when an authenticated control TCP link is currently open.
+    pub const fn is_control_link_connected(&self) -> bool {
+        self.control_link_connected
+    }
+
+    /// Sets the transport kind observed on an accepted inbound or outbound control socket.
+    pub fn set_observed_transport(&mut self, transport: TransportKind) {
+        self.override_transport = Some(transport);
     }
 
     /// Returns the current consumer demand snapshot.
@@ -156,7 +172,24 @@ impl ContinuitySessionMachine {
         if self.demand.has_active_demand() {
             match self.phase {
                 SessionPhase::Armed => {
-                    self.begin_negotiation(&mut cmds);
+                    if self.control_link_connected {
+                        let transport = self.active_transport();
+                        self.phase = if Self::is_wired_transport(transport) {
+                            SessionPhase::StreamingUsb
+                        } else {
+                            SessionPhase::StreamingWifi
+                        };
+                        let decision = self.governor.evaluate(
+                            self.demand,
+                            transport,
+                            ThermalStatus::None,
+                            2_000,
+                            0,
+                        );
+                        cmds.push(SessionCommand::SendStartStream(decision.capture_spec));
+                    } else {
+                        self.begin_negotiation(&mut cmds);
+                    }
                 }
                 SessionPhase::StreamingUsb | SessionPhase::StreamingWifi => {
                     let decision = self.governor.evaluate(
@@ -185,12 +218,10 @@ impl ContinuitySessionMachine {
     /// Called once the Noise handshake completes on the active control channel.
     pub fn on_handshake_established(&mut self) -> Vec<SessionCommand> {
         let mut cmds = Vec::new();
+        self.control_link_connected = true;
         let transport = self.active_transport();
         let was_failover = self.phase == SessionPhase::FailoverHandover;
-        self.phase = if matches!(
-            transport,
-            TransportKind::UsbAoa | TransportKind::UsbAdb | TransportKind::UsbNcm
-        ) {
+        self.phase = if Self::is_wired_transport(transport) {
             SessionPhase::StreamingUsb
         } else {
             SessionPhase::StreamingWifi
@@ -214,6 +245,7 @@ impl ContinuitySessionMachine {
     /// 5 GHz / 2.4 GHz Wi-Fi without dropping the macOS virtual camera stream.
     pub fn on_active_transport_disconnected(&mut self) -> Vec<SessionCommand> {
         let mut cmds = Vec::new();
+        self.control_link_connected = false;
         if matches!(
             self.phase,
             SessionPhase::StreamingUsb | SessionPhase::Negotiating
@@ -226,12 +258,74 @@ impl ContinuitySessionMachine {
                 return cmds;
             }
         }
+        self.override_transport = None;
         self.phase = if self.paired_device_id.is_some() {
             SessionPhase::Armed
         } else {
             SessionPhase::Idle
         };
         cmds
+    }
+
+    /// Transitions the Android client-side session machine when an outbound Noise control link
+    /// connects to a macOS host.
+    pub fn on_client_connected(&mut self, host_id: impl Into<String>, transport: TransportKind) {
+        self.paired_device_id = Some(host_id.into());
+        self.override_transport = Some(transport);
+        self.control_link_connected = true;
+        self.phase = SessionPhase::Armed;
+    }
+
+    /// Transitions the Android client-side session machine into active streaming upon receiving
+    /// `StartStream` from macOS.
+    pub fn on_client_stream_started(&mut self, width: u32, height: u32, fps: u32) {
+        if width > 0 && height > 0 {
+            self.demand.requested_width = width;
+            self.demand.requested_height = height;
+        }
+        if fps > 0 {
+            self.demand.requested_fps = fps;
+        }
+        self.control_link_connected = true;
+        self.phase = if Self::is_wired_transport(self.active_transport()) {
+            SessionPhase::StreamingUsb
+        } else {
+            SessionPhase::StreamingWifi
+        };
+    }
+
+    /// Updates the Android client-side negotiated format metadata on `UpdateStreamFormat`.
+    pub fn on_client_format_updated(&mut self, width: u32, height: u32, fps: u32) {
+        if width > 0 && height > 0 {
+            self.demand.requested_width = width;
+            self.demand.requested_height = height;
+        }
+        if fps > 0 {
+            self.demand.requested_fps = fps;
+        }
+    }
+
+    /// Transitions the Android client-side session machine back to `Armed` standby on `StopStream`.
+    pub fn on_client_stream_stopped(&mut self) {
+        self.phase = if self.control_link_connected || self.paired_device_id.is_some() {
+            SessionPhase::Armed
+        } else {
+            SessionPhase::Idle
+        };
+    }
+
+    /// Transitions the Android client-side session machine when the TCP control link to macOS drops.
+    pub fn on_client_disconnected(&mut self) {
+        self.control_link_connected = false;
+        self.override_transport = None;
+        self.phase = SessionPhase::Idle;
+    }
+
+    fn is_wired_transport(transport: TransportKind) -> bool {
+        matches!(
+            transport,
+            TransportKind::UsbAoa | TransportKind::UsbAdb | TransportKind::UsbNcm
+        )
     }
 
     /// Processes periodic telemetry from Android + reassembler to adjust target bitrate/resolution.

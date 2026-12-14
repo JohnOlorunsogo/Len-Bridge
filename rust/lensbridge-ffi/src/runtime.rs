@@ -88,6 +88,9 @@ struct RuntimeInner {
     stationary_mount_active: bool,
     control_tx_queue: VecDeque<ControlEnvelope>,
     next_control_seq: u64,
+    active_control_gen: u64,
+    video_fps_window_start: Instant,
+    video_fps_frame_count: u32,
     android_hw_commands: VecDeque<FfiAndroidHardwareCommand>,
     mdns_agent: Option<MdnsDiscoveryAgent>,
 }
@@ -131,11 +134,19 @@ impl BridgeRuntime {
                 stationary_mount_active: false,
                 control_tx_queue: VecDeque::new(),
                 next_control_seq: 1,
+                active_control_gen: 0,
+                video_fps_window_start: Instant::now(),
+                video_fps_frame_count: 0,
                 android_hw_commands: VecDeque::new(),
                 mdns_agent: None,
             }),
             sender_media: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> Arc<Self> {
+        Arc::new(Self::new())
     }
 
     fn mono_us(&self) -> u64 {
@@ -308,8 +319,25 @@ impl BridgeRuntime {
             )
         };
 
-        let is_xxpsk3_pairing = active_psk.is_some();
-        let completed = if let Some(psk) = active_psk {
+        let observed_transport = stream
+            .peer_addr()
+            .ok()
+            .map(|a| {
+                if a.ip().is_loopback() {
+                    TransportKind::UsbAdb
+                } else {
+                    TransportKind::Wifi5ghz
+                }
+            })
+            .unwrap_or(TransportKind::Wifi5ghz);
+
+        // Noise_XXpsk3 msg1 (-> e) is 32 bytes; Noise_IK msg1 (-> e, es, s, ss + 32B seed + 32B tags)
+        // is 128 bytes. Auto-dispatch by payload length so an active QR ticket on macOS never breaks
+        // 1-RTT Noise_IK reconnects from already-paired Android phones.
+        let is_xxpsk3_pairing =
+            active_psk.is_some() && pair_init.noise_handshake_msg.len() <= 48;
+        let completed = if is_xxpsk3_pairing {
+            let psk = active_psk.expect("checked active_psk");
             // 3-message Noise_XXpsk3 pairing flow:
             let mut hs = NoiseControlHandshake::new_pairing_responder(&local_id, &psk)
                 .map_err(|e| e.to_string())?;
@@ -416,27 +444,37 @@ impl BridgeRuntime {
         }
 
         // Update session state and flush initial StartStream if demand is active!
-        {
+        let my_gen = {
             let mut g = self.inner.lock().expect("runtime mutex");
+            g.active_control_gen = g.active_control_gen.wrapping_add(1);
+            let conn_gen = g.active_control_gen;
+            g.control_tx_queue.clear();
             g.paired_peer_name = Some(pair_init.device_name);
             g.paired_peer_pub = Some(completed.remote_static_public);
-            g.active_qr_psk = None;
+            if is_xxpsk3_pairing {
+                g.active_qr_psk = None;
+            }
             g.session.set_paired_device(&pair_init.device_id);
+            g.session.set_observed_transport(observed_transport);
             let cmds = g.session.on_handshake_established();
             enqueue_session_commands(&mut g, cmds, self.mono_us());
-        }
+            conn_gen
+        };
 
         let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
         loop {
-            // Flush queued outbound control envelopes.
+            // Exit cleanly if a newer control connection has superseded this one.
             let pending: Vec<ControlEnvelope> = {
                 let mut g = self.inner.lock().expect("runtime mutex");
+                if g.active_control_gen != my_gen {
+                    return Ok(());
+                }
                 g.control_tx_queue.drain(..).collect()
             };
             for env in pending {
                 if let Ok(framed) = encode_framed_envelope(&env) {
                     if stream.write_all(&framed).is_err() {
-                        self.on_control_link_closed();
+                        self.on_control_link_closed(my_gen);
                         return Ok(());
                     }
                 }
@@ -445,7 +483,7 @@ impl BridgeRuntime {
             let mut tmp = [0u8; 2048];
             match stream.read(&mut tmp) {
                 Ok(0) => {
-                    self.on_control_link_closed();
+                    self.on_control_link_closed(my_gen);
                     return Ok(());
                 }
                 Ok(n) => {
@@ -458,15 +496,20 @@ impl BridgeRuntime {
                     if e.kind() == std::io::ErrorKind::WouldBlock
                         || e.kind() == std::io::ErrorKind::TimedOut => {}
                 Err(_) => {
-                    self.on_control_link_closed();
+                    self.on_control_link_closed(my_gen);
                     return Ok(());
                 }
             }
         }
     }
 
-    fn on_control_link_closed(&self) {
+    fn on_control_link_closed(&self, conn_gen: u64) {
         let mut g = self.inner.lock().expect("runtime mutex");
+        if g.active_control_gen != conn_gen {
+            return;
+        }
+        g.fps = 0.0;
+        g.video_fps_frame_count = 0;
         let cmds = g.session.on_active_transport_disconnected();
         enqueue_session_commands(&mut g, cmds, self.mono_us());
     }
@@ -545,6 +588,9 @@ impl BridgeRuntime {
             match frame.stream_id {
                 StreamId::Video => {
                     if let Ok(unpacked) = unpack_video_access_unit(&frame.payload) {
+                        if !unpacked.length_prefixed_nals.is_empty() {
+                            self.record_video_frame_for_fps();
+                        }
                         dispatch_video_frame_to_native_sink(
                             frame.codec,
                             frame.frame_id,
@@ -611,18 +657,44 @@ impl BridgeRuntime {
         let qr = QrPairingPayload::from_qr_uri(&qr_uri, now_sec).map_err(|e| e.to_string())?;
         let host_pub = qr.decode_host_public_key().map_err(|e| e.to_string())?;
         let psk = qr.decode_psk().map_err(|e| e.to_string())?;
-        let target_ip = qr
-            .candidate_ips
-            .first()
-            .cloned()
-            .ok_or_else(|| "QR ticket contained no host IP candidates".to_string())?;
+        if qr.candidate_ips.is_empty() {
+            return Err("QR ticket contained no host IP candidates".to_string());
+        }
 
-        let addr: SocketAddr = format!("{target_ip}:{}", qr.control_port)
-            .parse()
-            .map_err(|e: std::net::AddrParseError| e.to_string())?;
+        // Prioritize routable LAN IPv4 addresses over link-local (169.254.x.x) and loopback.
+        let mut ordered_ips: Vec<&String> = qr.candidate_ips.iter().collect();
+        ordered_ips.sort_by_key(|ip| {
+            if ip.starts_with("127.") {
+                2u8
+            } else if ip.starts_with("169.254.") {
+                1u8
+            } else {
+                0u8
+            }
+        });
 
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
-            .map_err(|e| format!("failed to connect to macOS host {addr}: {e}"))?;
+        let mut connected: Option<(SocketAddr, TcpStream)> = None;
+        let mut last_err = String::new();
+        for target_ip in ordered_ips {
+            let addr: SocketAddr = match format!("{target_ip}:{}", qr.control_port).parse() {
+                Ok(a) => a,
+                Err(e) => {
+                    last_err = e.to_string();
+                    continue;
+                }
+            };
+            match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
+                Ok(s) => {
+                    connected = Some((addr, s));
+                    break;
+                }
+                Err(e) => {
+                    last_err = format!("{addr}: {e}");
+                }
+            }
+        }
+        let (addr, mut stream) = connected
+            .ok_or_else(|| format!("failed to connect to macOS host ({last_err})"))?;
         let _ = stream.set_nodelay(true);
 
         let local_id = {
@@ -688,6 +760,7 @@ impl BridgeRuntime {
 
         self.install_android_sender_session(
             stream,
+            rx_buf,
             SocketAddr::new(addr.ip(), confirm.udp_media_port as u16),
             completed,
             qr.host_name.clone(),
@@ -754,6 +827,7 @@ impl BridgeRuntime {
 
         self.install_android_sender_session(
             stream,
+            rx_buf,
             SocketAddr::new(addr.ip(), confirm.udp_media_port as u16),
             completed,
             host_name.clone(),
@@ -765,6 +839,7 @@ impl BridgeRuntime {
     fn install_android_sender_session(
         self: &Arc<Self>,
         mut stream: TcpStream,
+        mut rx_buf: BytesMut,
         peer_udp_addr: SocketAddr,
         completed: lensbridge_crypto::CompletedHandshake,
         host_name: String,
@@ -794,32 +869,144 @@ impl BridgeRuntime {
             });
         }
 
-        {
-            let mut g = self.inner.lock().expect("runtime mutex");
-            g.paired_peer_name = Some(host_name);
-            g.paired_peer_pub = Some(completed.remote_static_public);
-        }
+        let observed_transport = if peer_udp_addr.ip().is_loopback() {
+            TransportKind::UsbAdb
+        } else {
+            TransportKind::Wifi5ghz
+        };
 
-        // Spawn Android control reader thread to receive StartStream/Lens/Torch/MicroNack/PLI!
+        let my_gen = {
+            let mut g = self.inner.lock().expect("runtime mutex");
+            g.active_control_gen = g.active_control_gen.wrapping_add(1);
+            let conn_gen = g.active_control_gen;
+            g.paired_peer_name = Some(host_name.clone());
+            g.paired_peer_pub = Some(completed.remote_static_public);
+            g.session.on_client_connected(host_name, observed_transport);
+            conn_gen
+        };
+
+        // Spawn Android control reader + periodic DeviceTelemetry keepalive thread.
         let rt_clone = Arc::clone(self);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
         thread::Builder::new()
             .name("lensbridge-phone-ctrl".into())
             .spawn(move || {
-                let mut rx_buf = BytesMut::with_capacity(8192);
+                // Drain any envelopes (e.g. StartStream) coalesced into the TCP read buffer
+                // alongside PairConfirm / SessionAck during the handshake!
+                while let Ok(Some(env)) = try_decode_framed_envelope(&mut rx_buf) {
+                    rt_clone.handle_inbound_android_command(env);
+                }
                 let mut tmp = [0u8; 2048];
-                while let Ok(n) = stream.read(&mut tmp) {
-                    if n == 0 {
-                        break;
+                let mut last_telemetry = Instant::now();
+                loop {
+                    {
+                        let g = rt_clone.inner.lock().expect("runtime mutex");
+                        if g.active_control_gen != my_gen {
+                            return;
+                        }
                     }
-                    rx_buf.extend_from_slice(&tmp[..n]);
-                    while let Ok(Some(env)) = try_decode_framed_envelope(&mut rx_buf) {
-                        rt_clone.handle_inbound_android_command(env);
+
+                    if last_telemetry.elapsed() >= Duration::from_secs(1) {
+                        last_telemetry = Instant::now();
+                        let env = rt_clone.build_android_telemetry_envelope();
+                        if let Ok(framed) = encode_framed_envelope(&env) {
+                            if stream.write_all(&framed).is_err() {
+                                break;
+                            }
+                        }
+                    }
+
+                    match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            rx_buf.extend_from_slice(&tmp[..n]);
+                            while let Ok(Some(env)) = try_decode_framed_envelope(&mut rx_buf) {
+                                rt_clone.handle_inbound_android_command(env);
+                            }
+                        }
+                        Err(ref e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                        Err(_) => break,
                     }
                 }
+                rt_clone.on_android_control_disconnected(my_gen);
             })
             .map_err(|e| e.to_string())?;
 
         Ok(())
+    }
+
+    fn build_android_telemetry_envelope(&self) -> ControlEnvelope {
+        let now_us = self.mono_us();
+        let mut g = self.inner.lock().expect("runtime mutex");
+        let seq = next_seq(&mut g);
+        ControlEnvelope {
+            seq,
+            sent_mono_us: now_us,
+            payload: Some(Payload::DeviceTelemetry(lensbridge_proto::DeviceTelemetry {
+                active_transport: g.session.active_transport() as i32,
+                battery_percent: g.battery_percent,
+                is_charging: g.is_charging,
+                thermal_status: g.thermal_status as i32,
+                rtt_us: g.rtt_us,
+                packet_loss_ppm: g.packet_loss_ppm,
+                bitrate_kbps: g.bitrate_kbps,
+                encoded_fps: g.fps,
+                stationary_mount_active: g.stationary_mount_active,
+                active_lens_id: g.active_lens_id.clone(),
+                active_zoom_ratio: g.active_zoom_ratio,
+                oled_blackout_active: g.oled_blackout_enabled,
+            })),
+        }
+    }
+
+    fn on_android_control_disconnected(&self, conn_gen: u64) {
+        let should_cleanup = {
+            let mut g = self.inner.lock().expect("runtime mutex");
+            if g.active_control_gen != conn_gen {
+                return;
+            }
+            let was_streaming = matches!(
+                g.session.phase(),
+                SessionPhase::StreamingUsb | SessionPhase::StreamingWifi
+            );
+            g.session.on_client_disconnected();
+            g.fps = 0.0;
+            g.video_fps_frame_count = 0;
+            if was_streaming {
+                g.android_hw_commands
+                    .push_back(FfiAndroidHardwareCommand {
+                        command_type: "stop_stream".to_string(),
+                        width: 0,
+                        height: 0,
+                        fps: 0,
+                        bitrate_kbps: 0,
+                        use_hevc: true,
+                        lens_id: String::new(),
+                        zoom_ratio: 1.0,
+                        ev_offset: 0.0,
+                        flag_enabled: true,
+                    });
+            }
+            true
+        };
+        if should_cleanup {
+            let mut sm = self.sender_media.lock().expect("sender media mutex");
+            *sm = None;
+        }
+    }
+
+    fn record_video_frame_for_fps(&self) {
+        let mut g = self.inner.lock().expect("runtime mutex");
+        g.video_fps_frame_count = g.video_fps_frame_count.saturating_add(1);
+        let elapsed = g.video_fps_window_start.elapsed();
+        if elapsed >= Duration::from_millis(500) {
+            let secs = elapsed.as_secs_f32().max(0.001);
+            g.fps = (g.video_fps_frame_count as f32) / secs;
+            g.video_fps_frame_count = 0;
+            g.video_fps_window_start = Instant::now();
+        }
     }
 
     fn handle_inbound_android_command(&self, env: ControlEnvelope) {
@@ -848,6 +1035,8 @@ impl BridgeRuntime {
                     low_latency_fec: true,
                 });
                 let mut g = self.inner.lock().expect("runtime mutex");
+                g.session
+                    .on_client_stream_started(spec.width, spec.height, spec.fps);
                 g.bitrate_kbps = spec.target_bitrate_kbps;
                 g.active_lens_id = s.preferred_lens_id.clone();
                 g.active_zoom_ratio = s.zoom_ratio.max(0.5);
@@ -869,6 +1058,9 @@ impl BridgeRuntime {
             }
             Payload::StopStream(s) => {
                 let mut g = self.inner.lock().expect("runtime mutex");
+                g.session.on_client_stream_stopped();
+                g.fps = 0.0;
+                g.video_fps_frame_count = 0;
                 g.android_hw_commands
                     .push_back(FfiAndroidHardwareCommand {
                         command_type: "stop_stream".to_string(),
@@ -886,6 +1078,8 @@ impl BridgeRuntime {
             Payload::UpdateStreamFormat(u) => {
                 if let Some(spec) = u.video {
                     let mut g = self.inner.lock().expect("runtime mutex");
+                    g.session
+                        .on_client_format_updated(spec.width, spec.height, spec.fps);
                     g.bitrate_kbps = spec.target_bitrate_kbps;
                     let lens = g.active_lens_id.clone();
                     let zoom = g.active_zoom_ratio;
@@ -1060,6 +1254,7 @@ impl BridgeRuntime {
             )
             .map_err(|e| e.to_string())?;
 
+        let is_video_frame = !(is_config_flag || conv_meta.is_config_only);
         let count = datagrams.len();
         let mut prev_offset_us = 0u32;
         for dgram in datagrams {
@@ -1069,6 +1264,10 @@ impl BridgeRuntime {
                 prev_offset_us = dgram.send_offset_us;
             }
             let _ = active.udp_socket.send_to(&dgram.bytes, active.peer_udp_addr);
+        }
+        drop(sm);
+        if is_video_frame {
+            self.record_video_frame_for_fps();
         }
         Ok(count)
     }
@@ -1219,7 +1418,7 @@ impl BridgeRuntime {
             TransportKind::Wifi5ghz => "Wi-Fi 5 GHz",
             TransportKind::Wifi24ghz => "Wi-Fi 2.4 GHz",
             TransportKind::Unspecified => {
-                if g.paired_peer_name.is_some() {
+                if g.session.is_control_link_connected() {
                     "Connected LAN"
                 } else {
                     "Standby"

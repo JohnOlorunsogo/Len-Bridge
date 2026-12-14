@@ -112,4 +112,120 @@ mod tests {
 
         lensbridge_unregister_video_sink();
     }
+
+    #[test]
+    fn separate_mac_and_android_runtimes_sync_state_reconnect_with_active_qr_and_toggle_demand() {
+        let mac = crate::runtime::BridgeRuntime::new_for_test();
+        let android = crate::runtime::BridgeRuntime::new_for_test();
+
+        let mac_bundle = mac
+            .init_node("MacBook Studio".into(), None, None, true)
+            .expect("init mac");
+        mac.set_companion_preview_open(true);
+        let _android_bundle = android
+            .init_node("Redmi Note 13".into(), None, None, false)
+            .expect("init android");
+
+        // Include a link-local unreachable IP before 127.0.0.1 to verify multi-IP fallback.
+        let ticket = mac
+            .create_qr_ticket(vec!["169.254.254.254".into(), "127.0.0.1".into()])
+            .expect("qr ticket");
+        let host_pub = android
+            .pair_android_from_qr(ticket.qr_uri, "Redmi Note 13".into())
+            .expect("qr pair");
+        assert_eq!(host_pub, mac_bundle.public_key_b64);
+
+        // Wait for Android to receive StartStream and transition to streaming phase.
+        let mut saw_start = false;
+        for _ in 0..50 {
+            let cmds = android.drain_android_commands();
+            if cmds.iter().any(|c| c.command_type == "start_stream") {
+                saw_start = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(saw_start, "Android must receive start_stream after QR pairing");
+
+        let mac_status = mac.snapshot_status();
+        let android_status = android.snapshot_status();
+        assert!(
+            mac_status.phase == "streaming_usb" || mac_status.phase == "streaming_wifi",
+            "Mac must report streaming phase, got {}",
+            mac_status.phase
+        );
+        assert!(
+            android_status.phase == "streaming_usb" || android_status.phase == "streaming_wifi",
+            "Android must report streaming phase, got {}",
+            android_status.phase
+        );
+        assert_eq!(mac_status.paired_device_name.as_deref(), Some("Redmi Note 13"));
+        assert_eq!(android_status.paired_device_name.as_deref(), Some("MacBook Studio"));
+
+        // Toggle Mac preview demand off -> both enter armed, then back on -> both resume streaming!
+        mac.set_companion_preview_open(false);
+        let mut saw_stop = false;
+        for _ in 0..50 {
+            if android
+                .drain_android_commands()
+                .iter()
+                .any(|c| c.command_type == "stop_stream")
+            {
+                saw_stop = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(saw_stop, "Android must receive stop_stream when Mac demand drops");
+        assert_eq!(android.snapshot_status().phase, "armed");
+
+        mac.set_companion_preview_open(true);
+        let mut saw_restart = false;
+        for _ in 0..50 {
+            if android
+                .drain_android_commands()
+                .iter()
+                .any(|c| c.command_type == "start_stream")
+            {
+                saw_restart = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(saw_restart, "Mac must send start_stream on existing connected link when demand returns");
+        assert!(
+            android.snapshot_status().phase == "streaming_usb"
+                || android.snapshot_status().phase == "streaming_wifi"
+        );
+
+        // Generate a fresh QR ticket on Mac (sets active_qr_psk = Some), then perform 1-RTT Noise_IK
+        // reconnect from Android! Must NOT collide with Noise_XXpsk3, and superseded connection must
+        // NOT tear down the new active session.
+        let _fresh_qr = mac
+            .create_qr_ticket(vec!["127.0.0.1".into()])
+            .expect("fresh qr");
+        let reconnected_name = android
+            .connect_paired_host(
+                "127.0.0.1".into(),
+                mac_bundle.control_port,
+                host_pub,
+                "Redmi Note 13".into(),
+            )
+            .expect("Noise_IK reconnect must succeed even when Mac has active QR ticket");
+        assert_eq!(reconnected_name, "MacBook Studio");
+
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let mac_after = mac.snapshot_status();
+        let android_after = android.snapshot_status();
+        assert!(
+            mac_after.phase == "streaming_usb" || mac_after.phase == "streaming_wifi",
+            "Mac must stay streaming after Noise_IK reconnect, got {}",
+            mac_after.phase
+        );
+        assert!(
+            android_after.phase == "streaming_usb" || android_after.phase == "streaming_wifi",
+            "Android must stay streaming after Noise_IK reconnect, got {}",
+            android_after.phase
+        );
+    }
 }
