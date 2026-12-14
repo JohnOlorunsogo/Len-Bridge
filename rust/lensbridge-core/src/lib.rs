@@ -73,6 +73,49 @@ mod tests {
     }
 
     #[test]
+    fn kalman_clock_sync_preserves_monotonicity_across_wifi_to_usb_discontinuity() {
+        let mut sync = KalmanClockSynchronizer::new(4_000_000);
+        let base_mac_ns: u64 = 100_000_000_000;
+        let base_android_ns: u64 = 500_000_000_000;
+
+        let mut last_pts_ns = 0u64;
+
+        // Phase 1: 60 frames over high-latency Wi-Fi (25 ms propagation delay).
+        for i in 0..60u64 {
+            let dt_ns = i * 16_666_667;
+            let android_pts_ns = base_android_ns + dt_ns;
+            let arrival_ns = base_mac_ns + dt_ns + 25_000_000;
+            sync.observe_one_way_packet(android_pts_ns, arrival_ns);
+            let mapped = sync.map_capture_pts_us_to_mac_ns(android_pts_ns / 1_000, arrival_ns, false);
+            assert!(mapped > last_pts_ns, "frame {i} PTS must be strictly monotonic");
+            last_pts_ns = mapped;
+        }
+
+        // Phase 2: Mid-call handover to low-latency USB (1 ms propagation delay) with discontinuity!
+        // Arrival time at frame 60 is earlier than frame 59's mapped playout timestamp;
+        // reset_for_discontinuity must NOT allow PTS to step backwards.
+        for i in 60..120u64 {
+            let dt_ns = i * 16_666_667;
+            let android_pts_ns = base_android_ns + dt_ns;
+            let arrival_ns = base_mac_ns + dt_ns + 1_000_000;
+            let is_discontinuity = i == 60;
+            if !is_discontinuity {
+                sync.observe_one_way_packet(android_pts_ns, arrival_ns);
+            }
+            let mapped = sync.map_capture_pts_us_to_mac_ns(
+                android_pts_ns / 1_000,
+                arrival_ns,
+                is_discontinuity,
+            );
+            assert!(
+                mapped > last_pts_ns,
+                "frame {i} PTS stepped backwards across discontinuity: {mapped} <= {last_pts_ns}"
+            );
+            last_pts_ns = mapped;
+        }
+    }
+
+    #[test]
     fn abr_governor_steps_down_on_thermal_and_offloads_4k_to_metalfx() {
         let mut gov = StreamAbrGovernor::new(true);
         let demand_4k = ConsumerDemand {

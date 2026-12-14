@@ -71,13 +71,21 @@ impl KalmanClockSynchronizer {
         }
     }
 
-    /// Resets clock state on `clock_discontinuity` (e.g., lens camera device re-open or sleep/wake).
+    /// Resets clock state completely for a brand-new session.
     pub fn reset(&mut self) {
+        self.reset_for_discontinuity();
+        self.last_mapped_mac_ns = None;
+    }
+
+    /// Resets skew/offset estimation on a mid-stream `clock_discontinuity` (e.g., USB <-> Wi-Fi
+    /// handover or camera device re-open) while preserving `last_mapped_mac_ns` so
+    /// `CMIOExtension` / `VideoToolbox` presentation timestamps remain strictly monotonic even
+    /// when propagation delay drops suddenly (such as Wi-Fi -> USB handover).
+    pub fn reset_for_discontinuity(&mut self) {
         self.initialized = false;
         self.alpha = 1.0;
         self.offset_rel_ns = 0.0;
         self.error_cov = 1.0e12;
-        self.last_mapped_mac_ns = None;
         self.window.clear();
         self.anchor_obs = None;
     }
@@ -182,7 +190,7 @@ impl KalmanClockSynchronizer {
         discontinuity: bool,
     ) -> u64 {
         if discontinuity {
-            self.reset();
+            self.reset_for_discontinuity();
         }
         let android_ns = (capture_pts_us as u128).saturating_mul(1_000) as u64;
         if !self.initialized {
