@@ -1,0 +1,377 @@
+package com.tekskillz.lensbridge
+
+import android.Manifest
+import android.app.NotificationManager
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.hardware.usb.UsbAccessory
+import android.hardware.usb.UsbManager
+import android.net.Uri
+import android.os.BatteryManager
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
+import android.view.WindowManager
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+import io.flutter.view.TextureRegistry
+import java.net.Inet4Address
+import java.net.NetworkInterface
+
+/**
+ * Primary Flutter host activity binding:
+ * - Zero-copy Impeller `TextureRegistry.SurfaceProducer` local camera preview
+ * - `CameraEncoderPipeline` (`Camera2` -> hardware `MediaCodec` HEVC/H.264 -> JNI)
+ * - `AudioCapturePipeline` (48 kHz low-latency `AudioRecord` -> JNI Opus)
+ * - Two-tier Android 14–16+ Foreground Services (`CompanionBleService` & `CameraStreamService`)
+ * - `#000000` OLED Blackout window brightness dimming & preview detachment.
+ */
+class MainActivity : FlutterActivity() {
+    companion object {
+        private const val CHANNEL_NAME = "com.tekskillz.lensbridge/android_native"
+        private const val REQ_MEDIA_PERMISSIONS = 5101
+    }
+
+    private var methodChannel: MethodChannel? = null
+    private var surfaceProducer: TextureRegistry.SurfaceProducer? = null
+    private var cameraPipeline: CameraEncoderPipeline? = null
+    private var audioPipeline: AudioCapturePipeline? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(QuickMountTileService.EXTRA_QUICK_MOUNT_ARM, false)) {
+            methodChannel?.invokeMethod("onQuickMountRequested", true)
+        }
+        if (intent.action == UsbManager.ACTION_USB_ACCESSORY_ATTACHED) {
+            methodChannel?.invokeMethod("onUsbAccessoryAttached", true)
+        }
+    }
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        // Touch NativeMediaBridge once so liblensbridge_ffi.so loads early.
+        val _loaded = NativeMediaBridge.isLoaded
+
+        val producer = flutterEngine.renderer.createSurfaceProducer()
+        producer.setSize(1280, 720)
+        surfaceProducer = producer
+
+        val cam = CameraEncoderPipeline(applicationContext).also {
+            it.setPreviewSurface(producer.surface)
+        }
+        cameraPipeline = cam
+        audioPipeline = AudioCapturePipeline()
+
+        val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL_NAME)
+        ch.setMethodCallHandler { call, result ->
+            handleMethodCall(call, result)
+        }
+        methodChannel = ch
+
+        CompanionBleService.mountStateListener = { mounted ->
+            runOnUiThread {
+                methodChannel?.invokeMethod("onStationaryMountChanged", mounted)
+            }
+        }
+        CameraStreamService.telemetryListener = { batteryPct, isCharging, thermalLevel ->
+            runOnUiThread {
+                methodChannel?.invokeMethod(
+                    "onDeviceHealthChanged",
+                    mapOf(
+                        "batteryPercent" to batteryPct,
+                        "isCharging" to isCharging,
+                        "thermalLevel" to thermalLevel,
+                    ),
+                )
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        CompanionBleService.mountStateListener = null
+        CameraStreamService.telemetryListener = null
+        audioPipeline?.stop()
+        cameraPipeline?.stop()
+        surfaceProducer?.release()
+        surfaceProducer = null
+        super.onDestroy()
+    }
+
+    private fun handleMethodCall(call: MethodCall, result: MethodChannel.Result) {
+        when (call.method) {
+            "getDeviceStatus" -> {
+                val (battPct, charging) = readBatteryState()
+                result.success(
+                    mapOf(
+                        "previewTextureId" to (surfaceProducer?.id() ?: -1L),
+                        "deviceModel" to "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+                        "manufacturer" to Build.MANUFACTURER,
+                        "sdkInt" to Build.VERSION.SDK_INT,
+                        "hasCameraPermission" to hasPermission(Manifest.permission.CAMERA),
+                        "hasMicPermission" to hasPermission(Manifest.permission.RECORD_AUDIO),
+                        "canUseFullScreenIntent" to canWakeFromFullScreenIntent(),
+                        "ignoringBatteryOptimizations" to isIgnoringBatteryOpt(),
+                        "usbAccessoryAttached" to hasAttachedLensBridgeUsbAccessory(),
+                        "localIpv4Addresses" to discoverLocalIpv4Addresses(),
+                        "batteryPercent" to battPct,
+                        "isCharging" to charging,
+                        "thermalLevel" to readCurrentThermalLevel(),
+                        "stationaryMounted" to CompanionBleService.stationaryMounted,
+                    )
+                )
+            }
+
+            "requestMediaPermissions" -> {
+                requestRequiredPermissions()
+                result.success(true)
+            }
+
+            "discoverOpticalLenses" -> {
+                val lenses = cameraPipeline?.discoverOpticalLenses()?.map { it.toMap() }
+                    ?: emptyList()
+                result.success(lenses)
+            }
+
+            "startCompanionStandbyService" -> {
+                val gattBytes = call.argument<ByteArray>("gattPayload")
+                val svcIntent = Intent(this, CompanionBleService::class.java).apply {
+                    if (gattBytes != null) {
+                        putExtra(CompanionBleService.EXTRA_GATT_PAYLOAD, gattBytes)
+                    }
+                }
+                startForegroundCompat(svcIntent)
+                result.success(true)
+            }
+
+            "applyHardwareCommand" -> {
+                val cmdType = call.argument<String>("commandType") ?: ""
+                applyRustHardwareCommand(cmdType, call)
+                result.success(true)
+            }
+
+            "setOledBlackoutWindow" -> {
+                val enabled = call.argument<Boolean>("enabled") ?: false
+                applyOledBlackoutBrightness(enabled)
+                cameraPipeline?.setOledBlackout(enabled)
+                result.success(true)
+            }
+
+            "openFullScreenIntentSettings" -> {
+                openFullScreenWakeSettings()
+                result.success(true)
+            }
+
+            "openBatteryOptimizationSettings" -> {
+                openBatteryUnrestrictedSettings()
+                result.success(true)
+            }
+
+            else -> result.notImplemented()
+        }
+    }
+
+    private fun applyRustHardwareCommand(cmdType: String, call: MethodCall) {
+        val cam = cameraPipeline ?: return
+        when (cmdType) {
+            "start_stream", "update_format" -> {
+                if (!hasPermission(Manifest.permission.CAMERA)) {
+                    requestRequiredPermissions()
+                    return
+                }
+                startForegroundCompat(Intent(this, CameraStreamService::class.java))
+                val width = call.argument<Int>("width") ?: 1920
+                val height = call.argument<Int>("height") ?: 1080
+                val fps = call.argument<Int>("fps") ?: 60
+                val bitrateKbps = call.argument<Int>("bitrateKbps") ?: 12_000
+                val useHevc = call.argument<Boolean>("useHevc") ?: true
+                val lensId = call.argument<String>("lensId") ?: "0"
+                val zoom = (call.argument<Double>("zoomRatio") ?: 1.0).toFloat()
+                val enableAudio = call.argument<Boolean>("flagEnabled") ?: true
+
+                surfaceProducer?.setSize(width.coerceAtMost(1920), height.coerceAtMost(1080))
+                cam.setPreviewSurface(surfaceProducer?.surface)
+                cam.startOrReconfigure(
+                    width = width,
+                    height = height,
+                    fps = fps,
+                    bitrateKbps = bitrateKbps,
+                    useHevc = useHevc,
+                    cameraId = lensId,
+                    zoomRatio = zoom,
+                )
+                if (cmdType == "start_stream" &&
+                    enableAudio &&
+                    hasPermission(Manifest.permission.RECORD_AUDIO)
+                ) {
+                    audioPipeline?.start()
+                }
+            }
+
+            "stop_stream" -> {
+                audioPipeline?.stop()
+                cam.stop()
+                stopService(Intent(this, CameraStreamService::class.java))
+            }
+
+            "request_keyframe" -> cam.requestInstantSyncKeyframe()
+
+            "set_lens", "set_zoom" -> {
+                val lensId = call.argument<String>("lensId") ?: "0"
+                val zoom = (call.argument<Double>("zoomRatio") ?: 1.0).toFloat()
+                cam.setLensAndZoom(lensId, zoom)
+            }
+
+            "set_exposure" -> {
+                val ev = (call.argument<Double>("evOffset") ?: 0.0).toFloat()
+                cam.setExposureCompensationEv(ev)
+            }
+
+            "toggle_torch" -> {
+                val on = call.argument<Boolean>("flagEnabled") ?: false
+                cam.setTorch(on)
+            }
+
+            "set_oled_blackout" -> {
+                val on = call.argument<Boolean>("flagEnabled") ?: false
+                applyOledBlackoutBrightness(on)
+                cam.setOledBlackout(on)
+            }
+        }
+    }
+
+    private fun applyOledBlackoutBrightness(blackout: Boolean) {
+        val lp = window.attributes
+        lp.screenBrightness = if (blackout) {
+            0.005f
+        } else {
+            WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        }
+        window.attributes = lp
+    }
+
+    private fun hasPermission(permission: String): Boolean =
+        ContextCompat.checkSelfPermission(this, permission) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun requestRequiredPermissions() {
+        val perms = mutableListOf(
+            Manifest.permission.CAMERA,
+            Manifest.permission.RECORD_AUDIO,
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            perms.add(Manifest.permission.BLUETOOTH_ADVERTISE)
+            perms.add(Manifest.permission.BLUETOOTH_CONNECT)
+            perms.add(Manifest.permission.BLUETOOTH_SCAN)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        ActivityCompat.requestPermissions(this, perms.toTypedArray(), REQ_MEDIA_PERMISSIONS)
+    }
+
+    private fun startForegroundCompat(intent: Intent) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun canWakeFromFullScreenIntent(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            return true
+        }
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        return nm.canUseFullScreenIntent()
+    }
+
+    private fun isIgnoringBatteryOpt(): Boolean {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        return pm.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    private fun openFullScreenWakeSettings() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                Uri.parse("package:$packageName"),
+            )
+            startActivity(intent)
+        }
+    }
+
+    private fun openBatteryUnrestrictedSettings() {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:$packageName"),
+        )
+        startActivity(intent)
+    }
+
+    private fun hasAttachedLensBridgeUsbAccessory(): Boolean {
+        val usb = getSystemService(Context.USB_SERVICE) as? UsbManager ?: return false
+        val list: Array<UsbAccessory> = usb.accessoryList ?: return false
+        return list.any { it.manufacturer == "Tekskillz" }
+    }
+
+    private fun readBatteryState(): Pair<Int, Boolean> {
+        val b = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = b?.getIntExtra(BatteryManager.EXTRA_LEVEL, 100) ?: 100
+        val scale = b?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        val status = b?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val pct = if (scale > 0) ((level * 100) / scale).coerceIn(0, 100) else 100
+        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+            status == BatteryManager.BATTERY_STATUS_FULL
+        return pct to charging
+    }
+
+    private fun readCurrentThermalLevel(): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return 0
+        }
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        return when (pm.currentThermalStatus) {
+            PowerManager.THERMAL_STATUS_NONE -> 0
+            PowerManager.THERMAL_STATUS_LIGHT -> 1
+            PowerManager.THERMAL_STATUS_MODERATE -> 2
+            PowerManager.THERMAL_STATUS_SEVERE -> 3
+            else -> 4
+        }
+    }
+
+    private fun discoverLocalIpv4Addresses(): List<String> {
+        val out = mutableListOf<String>()
+        try {
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return listOf("127.0.0.1")
+            for (iface in interfaces) {
+                if (!iface.isUp || iface.isLoopback) continue
+                for (addr in iface.inetAddresses) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val ip = addr.hostAddress ?: continue
+                        if (!out.contains(ip)) {
+                            out.add(ip)
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return if (out.isEmpty()) listOf("127.0.0.1") else out
+    }
+}

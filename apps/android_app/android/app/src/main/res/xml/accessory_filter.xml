@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Matches LENSBRIDGE_AOA_MANUFACTURER / MODEL / VERSION in rust/lensbridge-transport/src/usb_aoa.rs -->
+    <usb-accessory
+        manufacturer="Tekskillz"
+        model="LensBridge Continuity Host"
+        version="1.0" />
+</resources>
