@@ -1,0 +1,168 @@
+import 'package:android_app/src/android_companion_app.dart';
+import 'package:android_app/src/features/pairing/qr_pair_screen.dart';
+import 'package:android_app/src/services/android_native_channel.dart';
+import 'package:android_app/src/state/android_camera_providers.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:lensbridge_ffi/lensbridge_ffi.dart';
+
+void main() {
+  Widget buildTestApp({
+    required FakeBridgeControllerClient bridge,
+    required FakeAndroidNativeClient native,
+    InMemoryAndroidSecureVault? vault,
+    ThemeMode themeMode = ThemeMode.dark,
+    String initialRoute = '/',
+    double textScale = 1.0,
+  }) {
+    return ProviderScope(
+      overrides: [
+        androidBridgeClientProvider.overrideWithValue(bridge),
+        androidNativeClientProvider.overrideWithValue(native),
+        androidSecureVaultProvider.overrideWithValue(
+          vault ?? InMemoryAndroidSecureVault(),
+        ),
+        enableAndroidTimersProvider.overrideWithValue(false),
+        enableLiveQrCameraProvider.overrideWithValue(false),
+      ],
+      child: MediaQuery(
+        data: MediaQueryData(textScaler: TextScaler.linear(textScale)),
+        child: LensBridgeAndroidApp(
+          themeMode: themeMode,
+          initialRoute: initialRoute,
+        ),
+      ),
+    );
+  }
+
+  testWidgets(
+    'supports QR pairing into Android Keystore, lens switching, Redmi HyperOS '
+    'readiness checklist, and OLED Blackout Dock long-press touch guard',
+    (WidgetTester tester) async {
+      await tester.binding.setSurfaceSize(const Size(430, 932));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final bridge = FakeBridgeControllerClient();
+      final native = FakeAndroidNativeClient(
+        status: const AndroidDeviceStatus(
+          deviceModel: 'Redmi Note 13 Pro',
+          manufacturer: 'Xiaomi',
+          ignoringBatteryOptimizations: false,
+        ),
+      );
+      final vault = InMemoryAndroidSecureVault();
+
+      await tester.pumpWidget(
+        buildTestApp(bridge: bridge, native: native, vault: vault),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('Redmi Note 13 Pro'), findsOneWidget);
+
+      // Switch to 0.5x Ultra-Wide lens and toggle Torch.
+      await tester.ensureVisible(find.text('0.5x'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('0.5x'));
+      await tester.pumpAndSettle();
+      expect(bridge.readTelemetry().activeZoomRatio, closeTo(0.5, 0.01));
+      expect(
+        native.appliedCommands.any((c) => c.commandType == 'set_lens'),
+        isTrue,
+      );
+
+      await tester.tap(find.text('Torch Off'));
+      await tester.pumpAndSettle();
+      expect(bridge.readTelemetry().torchEnabled, isTrue);
+
+      // Navigate to Setup and verify Xiaomi/Redmi HyperOS guidance renders.
+      await tester.tap(find.text('Setup'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Xiaomi / Redmi HyperOS'), findsOneWidget);
+      await tester.tap(find.text('Back'));
+      await tester.pumpAndSettle();
+
+      // Navigate to Pair Mac, test invalid URI rejection, then valid QR URI.
+      await tester.tap(find.text('Pair Mac'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'https://wrong.example');
+      await tester.tap(find.text('Verify & Pair Mac'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Invalid QR code'), findsOneWidget);
+
+      await tester.enterText(
+        find.byType(TextField),
+        'lensbridge://pair?d=eyJ2ZXJzaW9uIjoxfQ',
+      );
+      await tester.tap(find.text('Verify & Pair Mac'));
+      await tester.pumpAndSettle();
+      expect(await vault.read('lensbridge_pinned_mac_json_v1'), isNotNull);
+
+      // Engage OLED Blackout Dock: normal tap must NOT unlock, long-press MUST!
+      await tester.ensureVisible(find.text('OLED Blackout Dock'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('OLED Blackout Dock'));
+      await tester.pumpAndSettle();
+      expect(native.blackoutWindowEnabled, isTrue);
+      expect(find.text('Long-Press to Exit OLED Dock'), findsOneWidget);
+
+      // Short accidental tap should keep OLED Blackout locked.
+      await tester.tap(find.text('Long-Press to Exit OLED Dock'));
+      await tester.pumpAndSettle();
+      expect(native.blackoutWindowEnabled, isTrue);
+
+      // Deliberate long-press unlocks OLED Blackout and restores preview.
+      await tester.longPress(find.text('Long-Press to Exit OLED Dock'));
+      await tester.pumpAndSettle();
+      expect(native.blackoutWindowEnabled, isFalse);
+      expect(find.text('OLED Blackout Dock'), findsOneWidget);
+    },
+  );
+
+  testWidgets('renders cleanly at 2.0x text scaling without overflow', (
+    WidgetTester tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(390, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    await tester.pumpWidget(
+      buildTestApp(
+        bridge: FakeBridgeControllerClient(),
+        native: FakeAndroidNativeClient(),
+        textScale: 2.0,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final mode in <ThemeMode>[ThemeMode.light, ThemeMode.dark]) {
+    testWidgets(
+      'meets WCAG contrast and tap-target guidelines in ${mode.name} theme',
+      (WidgetTester tester) async {
+        await tester.binding.setSurfaceSize(const Size(430, 960));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final handle = tester.ensureSemantics();
+        try {
+          await tester.pumpWidget(
+            buildTestApp(
+              bridge: FakeBridgeControllerClient(),
+              native: FakeAndroidNativeClient(),
+              themeMode: mode,
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
+          await expectLater(tester, meetsGuideline(iOSTapTargetGuideline));
+          await expectLater(tester, meetsGuideline(labeledTapTargetGuideline));
+          await expectLater(tester, meetsGuideline(textContrastGuideline));
+        } finally {
+          handle.dispose();
+        }
+      },
+    );
+  }
+}

@@ -80,6 +80,68 @@ class DiscoveredPeer {
   final String endpoint;
 }
 
+/// Immutable hardware command drained on Android and forwarded to
+/// `CameraEncoderPipeline.kt`.
+class AndroidHardwareCommand {
+  /// Creates an immutable [AndroidHardwareCommand].
+  const AndroidHardwareCommand({
+    required this.commandType,
+    this.width = 1920,
+    this.height = 1080,
+    this.fps = 60,
+    this.bitrateKbps = 12000,
+    this.useHevc = true,
+    this.lensId = '0',
+    this.zoomRatio = 1.0,
+    this.evOffset = 0.0,
+    this.flagEnabled = true,
+  });
+
+  /// Command identifier (`start_stream`, `stop_stream`, `set_lens`, etc.).
+  final String commandType;
+
+  /// Requested capture width.
+  final int width;
+
+  /// Requested capture height.
+  final int height;
+
+  /// Requested target frame rate.
+  final int fps;
+
+  /// Requested encoder bitrate in kbps.
+  final int bitrateKbps;
+
+  /// True for HEVC (`video/hevc`), false for AVC (`video/avc`).
+  final bool useHevc;
+
+  /// Camera2 camera ID.
+  final String lensId;
+
+  /// Optical/digital zoom multiplier.
+  final double zoomRatio;
+
+  /// Exposure EV compensation.
+  final double evOffset;
+
+  /// Generic boolean flag (`enableAudio`, `torch`, `oledBlackout`).
+  final bool flagEnabled;
+
+  /// Serializes into a MethodChannel argument map for `MainActivity.kt`.
+  Map<String, Object> toChannelMap() => <String, Object>{
+    'commandType': commandType,
+    'width': width,
+    'height': height,
+    'fps': fps,
+    'bitrateKbps': bitrateKbps,
+    'useHevc': useHevc,
+    'lensId': lensId,
+    'zoomRatio': zoomRatio,
+    'evOffset': evOffset,
+    'flagEnabled': flagEnabled,
+  };
+}
+
 /// Abstract control-plane interface decoupling UI/Riverpod providers from raw FFI.
 abstract interface class BridgeControllerClient {
   /// Verifies FFI bridge liveness.
@@ -139,6 +201,22 @@ abstract interface class BridgeControllerClient {
 
   /// Updates Android stationary landscape lid-mount detection state.
   void reportStationaryMount({required bool mounted});
+
+  /// Updates Android battery percentage, charging state, and thermal level.
+  void reportThermalAndBattery({
+    required int batteryPercent,
+    required bool isCharging,
+    required int thermalLevel,
+  });
+
+  /// Drains pending camera/encoder commands received from macOS.
+  List<AndroidHardwareCommand> drainHardwareCommands();
+
+  /// Builds a compact (`<= 180B`) BLE GATT proximity bootstrap payload.
+  Uint8List buildBleProximityPayload({
+    required List<String> candidateIps,
+    required bool mounted,
+  });
 }
 
 /// Production [BridgeControllerClient] backed by `lensbridge-ffi` via FRB v2.13.
@@ -309,6 +387,47 @@ class RustBridgeControllerClient implements BridgeControllerClient {
   void reportStationaryMount({required bool mounted}) {
     rust_api.reportAndroidStationaryMount(mounted: mounted);
   }
+
+  @override
+  void reportThermalAndBattery({
+    required int batteryPercent,
+    required bool isCharging,
+    required int thermalLevel,
+  }) {
+    rust_api.reportAndroidThermalAndBattery(
+      batteryPercent: batteryPercent,
+      isCharging: isCharging,
+      thermalLevel: thermalLevel,
+    );
+  }
+
+  @override
+  List<AndroidHardwareCommand> drainHardwareCommands() => rust_api
+      .drainAndroidHardwareCommands()
+      .map(
+        (c) => AndroidHardwareCommand(
+          commandType: c.commandType,
+          width: c.width,
+          height: c.height,
+          fps: c.fps,
+          bitrateKbps: c.bitrateKbps,
+          useHevc: c.useHevc,
+          lensId: c.lensId,
+          zoomRatio: c.zoomRatio,
+          evOffset: c.evOffset,
+          flagEnabled: c.flagEnabled,
+        ),
+      )
+      .toList(growable: false);
+
+  @override
+  Uint8List buildBleProximityPayload({
+    required List<String> candidateIps,
+    required bool mounted,
+  }) => rust_api.buildBleProximityPayload(
+    candidateIps: candidateIps,
+    mounted: mounted,
+  );
 }
 
 /// Deterministic in-memory [BridgeControllerClient] for fast widget & WCAG tests.
@@ -441,4 +560,37 @@ class FakeBridgeControllerClient implements BridgeControllerClient {
   void reportStationaryMount({required bool mounted}) {
     _snapshot = _snapshot.copyWith(stationaryMountActive: mounted);
   }
+
+  /// Queued commands simulated during Android widget tests.
+  final List<AndroidHardwareCommand> simulatedCommands =
+      <AndroidHardwareCommand>[];
+
+  @override
+  void reportThermalAndBattery({
+    required int batteryPercent,
+    required bool isCharging,
+    required int thermalLevel,
+  }) {
+    _snapshot = _snapshot.copyWith(
+      batteryPercent: batteryPercent,
+      isCharging: isCharging,
+    );
+  }
+
+  @override
+  List<AndroidHardwareCommand> drainHardwareCommands() {
+    if (simulatedCommands.isEmpty) {
+      return const <AndroidHardwareCommand>[];
+    }
+    final copy = List<AndroidHardwareCommand>.of(simulatedCommands);
+    simulatedCommands.clear();
+    return copy;
+  }
+
+  @override
+  Uint8List buildBleProximityPayload({
+    required List<String> candidateIps,
+    required bool mounted,
+  }) =>
+      Uint8List.fromList(const <int>[0x7B, 0x22, 0x76, 0x22, 0x3A, 0x31, 0x7D]);
 }
