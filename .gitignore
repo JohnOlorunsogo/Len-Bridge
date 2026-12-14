@@ -1,0 +1,60 @@
+# macOS
+.DS_Store
+*.swp
+*~.nib
+
+# Rust / Cargo
+/rust/target/
+**/target/
+
+# Dart / Flutter
+.dart_tool/
+.packages
+.pub-cache/
+.pub/
+build/
+**/build/
+**/.dart_tool/
+**/.flutter-plugins
+**/.flutter-plugins-dependencies
+**/pubspec.lock
+
+# Xcode / CocoaPods
+**/macos/Pods/
+**/macos/.symlinks/
+**/macos/Flutter/ephemeral/
+**/ios/Pods/
+**/ios/.symlinks/
+**/ios/Flutter/ephemeral/
+*.xcuserdata
+**/DerivedData/
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Android / Gradle
+**/android/.gradle/
+**/android/captures/
+**/android/gradlew
+**/android/gradlew.bat
+**/android/local.properties
+**/android/**/GeneratedPluginRegistrant.java
+**/android/app/debug/
+**/android/app/profile/
+**/android/app/release/
+**/android/app/src/main/jniLibs/
+*.apk
+*.aab
+*.iml
+
+# Compiled native artifacts copied into app targets
+apps/macos_app/macos/RustLibs/*.a
+apps/macos_app/macos/AudioDriver/build/
+
+# Secrets & certificates
+*.p12
+*.mobileprovision
+*.keystore
+*.jks
+.env
+.env.*
