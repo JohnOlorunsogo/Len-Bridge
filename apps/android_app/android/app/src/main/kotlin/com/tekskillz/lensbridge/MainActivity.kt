@@ -84,6 +84,17 @@ class MainActivity : FlutterActivity() {
         val cam = CameraEncoderPipeline(applicationContext).also {
             it.setPreviewSurface(producer.surface)
         }
+        producer.setCallback(
+            object : TextureRegistry.SurfaceProducer.Callback {
+                override fun onSurfaceAvailable() {
+                    cam.setPreviewSurface(producer.surface)
+                }
+
+                override fun onSurfaceCleanup() {
+                    cam.setPreviewSurface(null)
+                }
+            }
+        )
         cameraPipeline = cam
         audioPipeline = AudioCapturePipeline()
 

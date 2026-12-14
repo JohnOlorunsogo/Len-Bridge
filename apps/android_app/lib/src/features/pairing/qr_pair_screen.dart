@@ -26,10 +26,12 @@ class QrPairScreen extends ConsumerStatefulWidget {
 
 class _QrPairScreenState extends ConsumerState<QrPairScreen> {
   final TextEditingController _uriController = TextEditingController();
+  MobileScannerController? _scannerController;
   bool _handledScan = false;
 
   @override
   void dispose() {
+    unawaited(_scannerController?.dispose());
     _uriController.dispose();
     super.dispose();
   }
@@ -39,6 +41,13 @@ class _QrPairScreenState extends ConsumerState<QrPairScreen> {
       return;
     }
     _handledScan = true;
+    // Release the QR scanner's CameraX/Camera2 handle BEFORE Noise pairing
+    // completes so incoming StartStream from macOS does not hit CAMERA_IN_USE.
+    try {
+      await _scannerController?.stop();
+    } on Exception {
+      // Ignore if scanner was already stopped or unmounted.
+    }
     final ok = await ref
         .read(androidCameraProvider.notifier)
         .pairFromQrUri(uri);
@@ -49,12 +58,20 @@ class _QrPairScreenState extends ConsumerState<QrPairScreen> {
       context.go('/');
     } else {
       _handledScan = false;
+      try {
+        await _scannerController?.start();
+      } on Exception {
+        // Ignore restart failure on test or headless environments.
+      }
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final liveScanner = ref.watch(enableLiveQrCameraProvider);
+    if (liveScanner && _scannerController == null) {
+      _scannerController = MobileScannerController();
+    }
     final busy = ref.watch(
       androidCameraProvider.select((AndroidCompanionState s) => s.pairingBusy),
     );
@@ -100,6 +117,7 @@ class _QrPairScreenState extends ConsumerState<QrPairScreen> {
                     borderRadius: BorderRadius.circular(12),
                     child: liveScanner
                         ? MobileScanner(
+                            controller: _scannerController,
                             onDetect: (BarcodeCapture capture) {
                               for (final code in capture.barcodes) {
                                 final raw = code.rawValue;

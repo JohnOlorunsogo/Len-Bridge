@@ -115,6 +115,8 @@ class AndroidCameraController extends Notifier<AndroidCompanionState> {
 
   Timer? _commandPumpTimer;
   Timer? _pixelShiftTimer;
+  Timer? _autoReconnectTimer;
+  bool _reconnectInFlight = false;
   StreamSubscription<bool>? _mountSub;
   StreamSubscription<(int, bool, int)>? _healthSub;
   StreamSubscription<bool>? _quickMountSub;
@@ -124,6 +126,7 @@ class AndroidCameraController extends Notifier<AndroidCompanionState> {
     ref.onDispose(() {
       _commandPumpTimer?.cancel();
       _pixelShiftTimer?.cancel();
+      _autoReconnectTimer?.cancel();
       unawaited(_mountSub?.cancel());
       unawaited(_healthSub?.cancel());
       unawaited(_quickMountSub?.cancel());
@@ -196,6 +199,15 @@ class AndroidCameraController extends Notifier<AndroidCompanionState> {
         const Duration(seconds: 30),
         (_) => advanceOledPixelShift(),
       );
+      _autoReconnectTimer?.cancel();
+      _autoReconnectTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+        if (state.pinnedMac != null &&
+            state.telemetry.phase == ContinuityPhase.idle &&
+            !state.pairingBusy &&
+            !_reconnectInFlight) {
+          unawaited(reconnectPinnedMac());
+        }
+      });
     }
 
     if (pinned != null) {
@@ -349,9 +361,10 @@ class AndroidCameraController extends Notifier<AndroidCompanionState> {
   /// Performs 1-RTT `Noise_IK` trusted reconnect to the pinned macOS host.
   Future<void> reconnectPinnedMac({bool userInitiated = false}) async {
     final pinned = state.pinnedMac;
-    if (pinned == null) {
+    if (pinned == null || _reconnectInFlight) {
       return;
     }
+    _reconnectInFlight = true;
     if (userInitiated) {
       state = state.copyWith(
         pairingBusy: true,
@@ -374,12 +387,18 @@ class AndroidCameraController extends Notifier<AndroidCompanionState> {
       );
     } on Exception catch (e) {
       if (userInitiated) {
+        final raw = e.toString();
+        final hint = raw.contains('closed during handshake')
+            ? ' Mac key may have rotated — scan a fresh QR code.'
+            : '';
         state = state.copyWith(
           pairingBusy: false,
           statusMessage:
-              'Could not reach ${pinned.name} (${pinned.lastHostIp}): $e',
+              'Could not reach ${pinned.name} (${pinned.lastHostIp}): $raw$hint',
         );
       }
+    } finally {
+      _reconnectInFlight = false;
     }
   }
 

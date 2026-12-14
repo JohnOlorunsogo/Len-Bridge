@@ -88,6 +88,8 @@ class CameraEncoderPipeline(private val context: Context) {
     private var torchEnabled: Boolean = false
     private var oledBlackoutActive: Boolean = false
     private var streaming: Boolean = false
+    private var streamingDesired: Boolean = false
+    private var openRetryCount: Int = 0
 
     /**
      * Attaches or updates the Flutter Impeller `TextureRegistry.SurfaceProducer`
@@ -272,19 +274,35 @@ class CameraEncoderPipeline(private val context: Context) {
         }
 
         stop()
+        streamingDesired = true
+        openRetryCount = 0
         ensureThreadsStarted()
         if (!configureHardwareEncoder()) {
             Log.e(TAG, "Hardware MediaCodec initialization failed")
+            streamingDesired = false
             return
         }
 
+        openCameraWithRetry()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openCameraWithRetry() {
+        if (!streamingDesired) {
+            return
+        }
         try {
             cameraManager.openCamera(
                 activeCameraId,
                 object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
+                        if (!streamingDesired) {
+                            camera.close()
+                            return
+                        }
                         cameraDevice = camera
                         streaming = true
+                        openRetryCount = 0
                         createCameraCaptureSession(camera)
                     }
 
@@ -299,13 +317,25 @@ class CameraEncoderPipeline(private val context: Context) {
                         camera.close()
                         cameraDevice = null
                         streaming = false
+                        val isTransientInUse =
+                            error == CameraDevice.StateCallback.ERROR_CAMERA_IN_USE ||
+                                error == CameraDevice.StateCallback.ERROR_MAX_CAMERAS_IN_USE
+                        if (isTransientInUse && streamingDesired && openRetryCount < 5) {
+                            openRetryCount += 1
+                            cameraHandler?.postDelayed({ openCameraWithRetry() }, 350L)
+                        }
                     }
                 },
                 cameraHandler,
             )
         } catch (err: Exception) {
             Log.e(TAG, "Failed to open Camera2 id=$activeCameraId: ${err.message}")
-            stop()
+            if (streamingDesired && openRetryCount < 5) {
+                openRetryCount += 1
+                cameraHandler?.postDelayed({ openCameraWithRetry() }, 350L)
+            } else {
+                stop()
+            }
         }
     }
 
@@ -386,7 +416,9 @@ class CameraEncoderPipeline(private val context: Context) {
     }
 
     fun stop() {
+        streamingDesired = false
         streaming = false
+        openRetryCount = 0
         try {
             captureSession?.stopRepeating()
         } catch (_: Exception) {
