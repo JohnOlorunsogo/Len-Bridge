@@ -16,9 +16,23 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 source "${SCRIPT_DIR}/env.sh"
 
 PREFLIGHT_ONLY=false
-if [[ "${1:-}" == "--preflight" ]]; then
-  PREFLIGHT_ONLY=true
-fi
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --preflight)
+      PREFLIGHT_ONLY=true
+      shift
+      ;;
+    -h|--help)
+      echo "Usage: $0 [--preflight]"
+      exit 0
+      ;;
+    *)
+      echo "ERROR: Unknown argument: $1" >&2
+      echo "Usage: $0 [--preflight]" >&2
+      exit 2
+      ;;
+  esac
+done
 
 DIST_DIR="${ROOT_DIR}/dist"
 mkdir -p "${DIST_DIR}"
@@ -32,10 +46,14 @@ if [[ "${PREFLIGHT_ONLY}" == "true" ]]; then
   if [[ ! -d "${APP_BUNDLE}" ]]; then
     (cd "${ROOT_DIR}/apps/macos_app" && flutter build macos --debug)
   fi
+  CAM_EXT="${APP_BUNDLE}/Contents/Library/SystemExtensions/com.tekskillz.lensbridge.cameraextension.systemextension"
+  AUDIO_DRV="${APP_BUNDLE}/Contents/Resources/LensBridgeAudio.driver"
   codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"
   echo "[LensBridge] Embedded CameraExtension & AudioDriver verification:"
-  test -d "${APP_BUNDLE}/Contents/Library/SystemExtensions/com.tekskillz.lensbridge.cameraextension.systemextension"
-  test -d "${APP_BUNDLE}/Contents/Resources/LensBridgeAudio.driver"
+  test -d "${CAM_EXT}"
+  test -d "${AUDIO_DRV}"
+  codesign --verify --strict --verbose=2 "${CAM_EXT}"
+  codesign --verify --strict --verbose=2 "${AUDIO_DRV}"
   ZIP_OUT="${DIST_DIR}/LensBridge-preflight.zip"
   rm -f "${ZIP_OUT}"
   ditto -c -k --sequesterRsrc --keepParent "${APP_BUNDLE}" "${ZIP_OUT}"
@@ -62,12 +80,19 @@ AUDIO_DRV="${APP_BUNDLE}/Contents/Resources/LensBridgeAudio.driver"
 CAM_ENT="${ROOT_DIR}/apps/macos_app/macos/CameraExtension/CameraExtension.entitlements"
 HOST_ENT="${ROOT_DIR}/apps/macos_app/macos/Runner/Release.entitlements"
 
+test -d "${CAM_EXT}" || { echo "ERROR: Missing CameraExtension at ${CAM_EXT}" >&2; exit 1; }
+test -d "${AUDIO_DRV}" || { echo "ERROR: Missing AudioDriver at ${AUDIO_DRV}" >&2; exit 1; }
+test -f "${CAM_ENT}" || { echo "ERROR: Missing entitlements at ${CAM_ENT}" >&2; exit 1; }
+test -f "${HOST_ENT}" || { echo "ERROR: Missing entitlements at ${HOST_ENT}" >&2; exit 1; }
+
 echo "[LensBridge] 3/5 Re-signing nested bundles inside-out with Hardened Runtime + secure timestamp..."
 codesign --force --options runtime --timestamp --sign "${DEV_ID}" "${AUDIO_DRV}"
 codesign --force --options runtime --timestamp --entitlements "${CAM_ENT}" --sign "${DEV_ID}" "${CAM_EXT}"
 
 if [[ -d "${APP_BUNDLE}/Contents/Frameworks" ]]; then
-  find "${APP_BUNDLE}/Contents/Frameworks" \( -name "*.dylib" -o -name "*.framework" \) -print0 | \
+  # -depth ensures post-order (inside-out) signing so nested dylibs/helpers are signed
+  # strictly before their enclosing .framework bundle.
+  find "${APP_BUNDLE}/Contents/Frameworks" -depth \( -name "*.dylib" -o -name "*.so" -o -name "*.xpc" -o -name "*.framework" \) -print0 | \
     while IFS= read -r -d '' item; do
       codesign --force --options runtime --timestamp --sign "${DEV_ID}" "${item}"
     done
@@ -75,6 +100,8 @@ fi
 
 codesign --force --options runtime --timestamp --entitlements "${HOST_ENT}" --sign "${DEV_ID}" "${APP_BUNDLE}"
 codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"
+codesign --verify --strict --verbose=2 "${CAM_EXT}"
+codesign --verify --strict --verbose=2 "${AUDIO_DRV}"
 
 ZIP_PATH="${DIST_DIR}/LensBridge-macOS.zip"
 DMG_PATH="${DIST_DIR}/LensBridge.dmg"

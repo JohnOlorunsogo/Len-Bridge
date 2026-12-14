@@ -6,11 +6,29 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 # shellcheck source=scripts/env.sh
 source "${SCRIPT_DIR}/env.sh"
 
-CONFIGURATION="${1:-Release}"
-PROFILE_LOWER="$(echo "${CONFIGURATION}" | tr '[:upper:]' '[:lower:]')"
+RAW_CONFIG="${1:-Release}"
+PROFILE_LOWER="$(echo "${RAW_CONFIG}" | tr '[:upper:]' '[:lower:]')"
+case "${PROFILE_LOWER}" in
+  debug)
+    CONFIGURATION="Debug"
+    ;;
+  release)
+    CONFIGURATION="Release"
+    ;;
+  *)
+    echo "ERROR: Unsupported configuration '${RAW_CONFIG}'. Expected Debug or Release." >&2
+    exit 2
+    ;;
+esac
 
 "${SCRIPT_DIR}/build_rust_macos.sh" "${PROFILE_LOWER}"
 swift "${SCRIPT_DIR}/configure_macos_xcodeproj.swift"
+
+echo "[LensBridge] Refreshing Flutter macOS ephemeral config (${CONFIGURATION})..."
+(
+  cd "${ROOT_DIR}/apps/macos_app"
+  flutter build macos "--${PROFILE_LOWER}" --config-only
+)
 
 echo "[LensBridge] Attempting provisioned System Extension build (-allowProvisioningUpdates, Team A94Y64M4JL)..."
 if (
