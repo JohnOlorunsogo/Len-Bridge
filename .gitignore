@@ -1,7 +1,9 @@
-# macOS
+# macOS & IDE
 .DS_Store
 *.swp
 *~.nib
+.idea/
+**/.idea/
 
 # Rust / Cargo
 /rust/target/

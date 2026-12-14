@@ -1,0 +1,319 @@
+import AppKit
+import FlutterMacOS
+import Foundation
+import SystemExtensions
+
+/// Central macOS native media & system-extension coordinator binding:
+/// 1. `VideoToolboxDecoder` (Rust C-ABI -> HW `IOSurface` decode)
+/// 2. `FrameProcessorPipeline` (ANE Portrait, Studio Light, Center Stage, Desk View, `MetalFX` 4K)
+/// 3. `PreviewTextureBridge` (Zero-copy 60fps `FlutterTexture`)
+/// 4. `CMIOSinkConnector` (App Group lease + `4cc_*` demand + Sink queue push)
+/// 5. `OSSystemExtensionManager` (`com.tekskillz.lensbridge.cameraextension` installer)
+/// 6. 1-Click CoreAudio HAL Virtual Microphone installer (`LensBridgeAudio.driver`)
+final class LensBridgeHostCoordinator: NSObject, OSSystemExtensionRequestDelegate {
+  static let channelName = "com.tekskillz.lensbridge/macos_native"
+  static let cameraExtensionBundleId = "com.tekskillz.lensbridge.cameraextension"
+  static let installedAudioHalPath = "/Library/Audio/Plug-Ins/HAL/LensBridgeAudio.driver"
+
+  private var methodChannel: FlutterMethodChannel?
+  private var previewBridge: PreviewTextureBridge?
+  private let frameProcessor = FrameProcessorPipeline()
+  private let cmioConnector = CMIOSinkConnector()
+  private var decoder: VideoToolboxDecoder?
+  private var bleManager: BleProximityManager?
+  private var diagnosticTimer: DispatchSourceTimer?
+  private var diagnosticTick: UInt64 = 0
+
+  private var extensionStatus: String = "checking"
+  private var pendingActivationResult: FlutterResult?
+
+  func attach(to flutterViewController: FlutterViewController) {
+    let registrar = flutterViewController.registrar(forPlugin: "LensBridgeHostCoordinator")
+    let preview = PreviewTextureBridge(textureRegistry: registrar.textures)
+    self.previewBridge = preview
+
+    let channel = FlutterMethodChannel(
+      name: Self.channelName,
+      binaryMessenger: registrar.messenger
+    )
+    channel.setMethodCallHandler { [weak self] call, result in
+      self?.handleMethodCall(call, result: result)
+    }
+    self.methodChannel = channel
+
+    // Initialize POSIX /lensbridge_audio_v1 (0644) shared memory for CoreAudio virtual mic.
+    _ = lensbridge_init_audio_shm(1)
+
+    let vtDecoder = VideoToolboxDecoder { [weak self] pixelBuffer, hostPtsNs, rot, mirror in
+      guard let self else { return }
+      let processed = self.frameProcessor.processFrame(
+        pixelBuffer,
+        rotationQuadrant: rot,
+        wireMirror: mirror
+      )
+      self.previewBridge?.publishFrame(processed)
+      self.cmioConnector.enqueueFrame(processed, hostPtsNs: hostPtsNs)
+    }
+    vtDecoder.start()
+    self.decoder = vtDecoder
+
+    cmioConnector.start()
+    refreshExtensionPresenceStatus()
+
+    let ble = BleProximityManager { [weak self] data in
+      if let jsonStr = String(data: data, encoding: .utf8) {
+        DispatchQueue.main.async {
+          self?.methodChannel?.invokeMethod("onBleProximityEndpoint", arguments: jsonStr)
+        }
+      }
+    }
+    self.bleManager = ble
+
+    if CommandLine.arguments.contains("--activate-camera-extension") {
+      activateCameraExtension(result: nil)
+    }
+  }
+
+  private func handleMethodCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    switch call.method {
+    case "getPreviewTextureId":
+      result(previewBridge?.textureId ?? -1)
+
+    case "getSystemIntegrationStatus":
+      refreshExtensionPresenceStatus()
+      result([
+        "cameraExtensionStatus": extensionStatus,
+        "virtualMicInstalled": FileManager.default.fileExists(atPath: Self.installedAudioHalPath),
+        "runningFromApplications": Bundle.main.bundlePath.hasPrefix("/Applications/"),
+        "localIpv4Addresses": Self.discoverLocalIpv4Addresses(),
+      ])
+
+    case "activateCameraExtension":
+      activateCameraExtension(result: result)
+
+    case "openSystemExtensionSettings":
+      if let url = URL(
+        string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
+      ) {
+        NSWorkspace.shared.open(url)
+      }
+      result(true)
+
+    case "installVirtualMicrophoneDriver":
+      installVirtualMicDriverWithAdminPrompt(result: result)
+
+    case "updateContinuityEffects":
+      guard let args = call.arguments as? [String: Any] else {
+        result(false)
+        return
+      }
+      let next = MacContinuityEffectsState(
+        portraitBokeh: args["portraitBokeh"] as? Bool ?? false,
+        portraitBlurStrength: args["portraitBlurStrength"] as? Double ?? 0.65,
+        studioLight: args["studioLight"] as? Bool ?? false,
+        studioLightIntensity: args["studioLightIntensity"] as? Double ?? 0.55,
+        centerStage: args["centerStage"] as? Bool ?? false,
+        deskView: args["deskView"] as? Bool ?? false,
+        deskViewTiltDeg: args["deskViewTiltDeg"] as? Double ?? 28.0,
+        superResolution4k: args["superResolution4k"] as? Bool ?? false,
+        mirrorHorizontal: args["mirrorHorizontal"] as? Bool ?? false
+      )
+      frameProcessor.updateEffects(next)
+      result(true)
+
+    case "setDiagnosticTestPattern":
+      let enabled = (call.arguments as? Bool) ?? false
+      setDiagnosticPattern(enabled: enabled)
+      result(true)
+
+    case "startBleProximity":
+      if let bytes = (call.arguments as? FlutterStandardTypedData)?.data {
+        bleManager?.start(initialEndpointPayload: bytes)
+      }
+      result(true)
+
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private func refreshExtensionPresenceStatus() {
+    let embeddedPath =
+      Bundle.main.bundleURL
+      .appendingPathComponent("Contents/Library/SystemExtensions")
+      .appendingPathComponent("\(Self.cameraExtensionBundleId).systemextension")
+      .path
+    if !FileManager.default.fileExists(atPath: embeddedPath) {
+      extensionStatus = "not_bundled"
+    } else if !Bundle.main.bundlePath.hasPrefix("/Applications/") {
+      if extensionStatus == "checking" {
+        extensionStatus = "ready_needs_applications_install"
+      }
+    } else if extensionStatus == "checking" {
+      extensionStatus = "bundled_ready"
+    }
+  }
+
+  private func activateCameraExtension(result: FlutterResult?) {
+    guard Bundle.main.bundlePath.hasPrefix("/Applications/") else {
+      extensionStatus = "requires_applications_folder"
+      result?([
+        "status": extensionStatus,
+        "message":
+          "macOS requires LensBridge.app to live in /Applications before activating CameraExtension. Run scripts/install_sysext.sh or move LensBridge.app to /Applications.",
+      ])
+      return
+    }
+    pendingActivationResult = result
+    let req = OSSystemExtensionRequest.activationRequest(
+      forExtensionWithIdentifier: Self.cameraExtensionBundleId,
+      queue: .main
+    )
+    req.delegate = self
+    OSSystemExtensionManager.shared.submitRequest(req)
+  }
+
+  // MARK: - OSSystemExtensionRequestDelegate
+
+  func request(
+    _ request: OSSystemExtensionRequest,
+    actionForReplacingExtension existing: OSSystemExtensionProperties,
+    withExtension ext: OSSystemExtensionProperties
+  ) -> OSSystemExtensionRequest.ReplacementAction {
+    .replace
+  }
+
+  func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
+    extensionStatus = "awaiting_user_approval"
+    methodChannel?.invokeMethod("onExtensionStatusChanged", arguments: extensionStatus)
+    if let cb = pendingActivationResult {
+      pendingActivationResult = nil
+      cb([
+        "status": extensionStatus,
+        "message":
+          "Approve LensBridge in System Settings -> General -> Login Items & Extensions -> Camera Extensions.",
+      ])
+    }
+  }
+
+  func request(
+    _ request: OSSystemExtensionRequest,
+    didFinishWithResult result: OSSystemExtensionRequest.Result
+  ) {
+    extensionStatus = (result == .completed) ? "active" : "will_complete_after_reboot"
+    cmioConnector.start()
+    methodChannel?.invokeMethod("onExtensionStatusChanged", arguments: extensionStatus)
+    if let cb = pendingActivationResult {
+      pendingActivationResult = nil
+      cb(["status": extensionStatus, "message": "LensBridge Camera Extension is active."])
+    }
+  }
+
+  func request(_ request: OSSystemExtensionRequest, didFailWithError error: Error) {
+    extensionStatus = "error"
+    methodChannel?.invokeMethod("onExtensionStatusChanged", arguments: extensionStatus)
+    if let cb = pendingActivationResult {
+      pendingActivationResult = nil
+      cb(["status": "error", "message": error.localizedDescription])
+    }
+  }
+
+  // MARK: - 1-Click CoreAudio HAL Virtual Microphone Installer
+
+  private func installVirtualMicDriverWithAdminPrompt(result: @escaping FlutterResult) {
+    guard
+      let bundledDriverUrl = Bundle.main.resourceURL?.appendingPathComponent(
+        "LensBridgeAudio.driver"
+      ),
+      FileManager.default.fileExists(atPath: bundledDriverUrl.path)
+    else {
+      result([
+        "installed": false,
+        "message": "Bundled LensBridgeAudio.driver not found in Resources.",
+      ])
+      return
+    }
+
+    let escapedSrc = bundledDriverUrl.path.replacingOccurrences(of: "'", with: "'\\''")
+    let shellCmd =
+      "rm -rf '/Library/Audio/Plug-Ins/HAL/LensBridgeAudio.driver' && "
+      + "ditto '\(escapedSrc)' '/Library/Audio/Plug-Ins/HAL/LensBridgeAudio.driver' && "
+      + "chown -R root:wheel '/Library/Audio/Plug-Ins/HAL/LensBridgeAudio.driver' && "
+      + "killall -9 coreaudiod || true"
+    let appleScriptSource =
+      "do shell script \"\(shellCmd.replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges"
+
+    DispatchQueue.global(qos: .userInitiated).async {
+      var errDict: NSDictionary?
+      let script = NSAppleScript(source: appleScriptSource)
+      _ = script?.executeAndReturnError(&errDict)
+      let ok =
+        errDict == nil && FileManager.default.fileExists(atPath: Self.installedAudioHalPath)
+      let msg =
+        (errDict?[NSAppleScript.errorMessage] as? String)
+        ?? (ok ? "LensBridge Microphone installed." : "Administrator prompt cancelled.")
+      DispatchQueue.main.async {
+        result(["installed": ok, "message": msg])
+      }
+    }
+  }
+
+  private func setDiagnosticPattern(enabled: Bool) {
+    diagnosticTimer?.cancel()
+    diagnosticTimer = nil
+    guard enabled else { return }
+
+    let timer = DispatchSource.makeTimerSource(
+      queue: DispatchQueue.global(qos: .userInteractive)
+    )
+    timer.schedule(deadline: .now(), repeating: .milliseconds(33))
+    timer.setEventHandler { [weak self] in
+      guard let self else { return }
+      self.diagnosticTick &+= 1
+      if let raw = PreviewTextureBridge.makeDiagnosticTestFrame(tick: self.diagnosticTick) {
+        let processed = self.frameProcessor.processFrame(
+          raw,
+          rotationQuadrant: 0,
+          wireMirror: false
+        )
+        self.previewBridge?.publishFrame(processed)
+        self.cmioConnector.enqueueFrame(processed, hostPtsNs: 0)
+      }
+    }
+    diagnosticTimer = timer
+    timer.resume()
+  }
+
+  static func discoverLocalIpv4Addresses() -> [String] {
+    var results: [String] = []
+    var ifaddr: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else {
+      return ["127.0.0.1"]
+    }
+    defer { freeifaddrs(ifaddr) }
+
+    var cursor: UnsafeMutablePointer<ifaddrs>? = firstAddr
+    while let iface = cursor?.pointee {
+      defer { cursor = iface.ifa_next }
+      guard let sa = iface.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) else { continue }
+      let name = String(cString: iface.ifa_name)
+      guard name.hasPrefix("en") || name.hasPrefix("bridge") else { continue }
+      var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+      if getnameinfo(
+        sa,
+        socklen_t(sa.pointee.sa_len),
+        &host,
+        socklen_t(host.count),
+        nil,
+        0,
+        NI_NUMERICHOST
+      ) == 0 {
+        let ip = String(cString: host)
+        if !ip.hasPrefix("127.") && !results.contains(ip) {
+          results.append(ip)
+        }
+      }
+    }
+    return results.isEmpty ? ["127.0.0.1"] : results
+  }
+}

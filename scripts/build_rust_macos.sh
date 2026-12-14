@@ -24,7 +24,8 @@ fi
 echo "[LensBridge] Building lensbridge-ffi (${PROFILE}) for ${RUST_TARGET}..."
 (
   cd "${ROOT_DIR}/rust"
-  cargo build -p lensbridge-ffi --target "${RUST_TARGET}" ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"}
+  MACOSX_DEPLOYMENT_TARGET=13.0 \
+    cargo build -p lensbridge-ffi --target "${RUST_TARGET}" ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"}
 )
 
 OUT_DIR="${ROOT_DIR}/apps/macos_app/macos/RustLibs"

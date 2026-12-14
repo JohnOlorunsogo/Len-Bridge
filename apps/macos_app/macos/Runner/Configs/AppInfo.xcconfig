@@ -1,0 +1,11 @@
+// Application-level settings for the LensBridge Runner target.
+PRODUCT_NAME = LensBridge
+PRODUCT_BUNDLE_IDENTIFIER = com.tekskillz.lensbridge
+PRODUCT_COPYRIGHT = Copyright © 2026 Tekskillz Technology LLC. All rights reserved.
+
+MACOSX_DEPLOYMENT_TARGET = 13.0
+DEVELOPMENT_TEAM = A94Y64M4JL
+ENABLE_HARDENED_RUNTIME = YES
+SWIFT_OBJC_BRIDGING_HEADER = Runner/Runner-Bridging-Header.h
+
+OTHER_LDFLAGS = $(inherited) -force_load "$(PROJECT_DIR)/RustLibs/liblensbridge_ffi.a" -framework VideoToolbox -framework CoreMediaIO -framework CoreMedia -framework CoreVideo -framework Vision -framework Metal -framework MetalFX -framework CoreImage -framework CoreBluetooth -framework SystemExtensions -framework IOKit -framework Security
