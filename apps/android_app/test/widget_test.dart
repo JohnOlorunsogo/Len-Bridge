@@ -149,7 +149,9 @@ void main() {
         'control_port': 55519,
         'candidate_ips': <String>['169.254.1.5', '192.168.1.42', '127.0.0.1'],
       });
-      final encoded = base64Url.encode(utf8.encode(payload)).replaceAll('=', '');
+      final encoded = base64Url
+          .encode(utf8.encode(payload))
+          .replaceAll('=', '');
       await tester.enterText(
         find.byType(TextField),
         'lensbridge://pair?d=$encoded',

@@ -143,9 +143,12 @@ class _TopAppHeader extends StatelessWidget {
     final hostSummary = switch ((pinnedMacName, phase)) {
       (final String name, ContinuityPhase.streamingUsb) ||
       (final String name, ContinuityPhase.streamingWifi) ||
-      (final String name, ContinuityPhase.failoverHandover) =>
-        'Live with $name',
-      (final String name, ContinuityPhase.armed) => 'Connected to $name (Standby)',
+      (
+        final String name,
+        ContinuityPhase.failoverHandover,
+      ) => 'Live with $name',
+      (final String name, ContinuityPhase.armed) =>
+        'Connected to $name (Standby)',
       (final String name, _) => 'Linked to $name (Disconnected)',
       (null, _) => 'Not paired with a Mac yet',
     };

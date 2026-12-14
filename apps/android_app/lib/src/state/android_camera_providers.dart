@@ -340,10 +340,11 @@ class AndroidCameraController extends Notifier<AndroidCompanionState> {
         final padded = base64Url.normalize(encoded);
         final decoded = utf8.decode(base64Url.decode(padded));
         final json = jsonDecode(decoded) as Map<String, Object?>;
-        final ips = (json['candidate_ips'] as List<Object?>? ?? const <Object?>[])
-            .whereType<String>()
-            .where((String ip) => ip.isNotEmpty)
-            .toList(growable: false);
+        final ips =
+            (json['candidate_ips'] as List<Object?>? ?? const <Object?>[])
+                .whereType<String>()
+                .where((String ip) => ip.isNotEmpty)
+                .toList(growable: false);
         final preferredIp = ips.firstWhere(
           (String ip) => !ip.startsWith('127.') && !ip.startsWith('169.254.'),
           orElse: () => ips.isNotEmpty ? ips.first : '127.0.0.1',
