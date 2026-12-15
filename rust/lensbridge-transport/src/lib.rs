@@ -308,6 +308,57 @@ mod tests {
     }
 
     #[test]
+    fn mid_stream_config_frame_preserves_subsequent_pframe_continuity() {
+        let key = [0x55u8; 32];
+        let tag = 0x4C42;
+        let sealer = StatelessMediaSealer::new(
+            MediaCipherSuite::Aes256Gcm,
+            &key,
+            1,
+            MediaDirection::AndroidToMac,
+        );
+        let opener = StatelessMediaOpener::new(
+            MediaCipherSuite::Aes256Gcm,
+            &key,
+            1,
+            MediaDirection::AndroidToMac,
+        );
+
+        let mut packetizer = MediaPacketizer::new(tag, sealer);
+        let mut reassembler = MediaReassembler::new(tag, opener, ReassemblerConfig::default());
+
+        let make_meta = |is_idr: bool, is_config: bool, pts: u64| OutboundFrameMeta {
+            stream_id: StreamId::Video,
+            codec: WireCodecId::Hevc,
+            capture_pts_us: pts,
+            is_idr,
+            is_config,
+            rotation: RotationQuadrant::Deg0,
+            mirror_horizontal: false,
+            clock_discontinuity: false,
+            enable_xor_fec: false,
+        };
+
+        // Frame 0: IDR
+        let (_, f0) = packetizer.packetize_frame(make_meta(true, false, 1000), &[1, 2, 3]).unwrap();
+        let s0 = reassembler.ingest_packet(10_000, &f0[0].bytes).unwrap();
+        assert_eq!(s0.frames.len(), 1);
+
+        // Frame 1: mid-stream config-only frame (e.g. MediaCodec onOutputFormatChanged)
+        let (_, f1) = packetizer.packetize_frame(make_meta(false, true, 2000), &[4, 5]).unwrap();
+        let s1 = reassembler.ingest_packet(20_000, &f1[0].bytes).unwrap();
+        assert_eq!(s1.frames.len(), 1);
+        assert!(s1.frames[0].is_config);
+
+        // Frame 2: P-frame immediately following config-only frame must NOT be dropped!
+        let (_, f2) = packetizer.packetize_frame(make_meta(false, false, 3000), &[6, 7, 8]).unwrap();
+        let s2 = reassembler.ingest_packet(30_000, &f2[0].bytes).unwrap();
+        assert_eq!(s2.frames.len(), 1);
+        assert_eq!(s2.frames[0].payload, vec![6, 7, 8]);
+        assert_eq!(reassembler.stats_broken_pframes_dropped, 0);
+    }
+
+    #[test]
     fn pure_rust_opus_48khz_inband_fec_and_posix_shm_ring_roundtrip() {
         let mut enc = LowLatencyOpusEncoder::new(1, 64_000).unwrap();
         let mut dec = LowLatencyOpusDecoder::new(1).unwrap();

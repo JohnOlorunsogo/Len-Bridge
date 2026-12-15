@@ -435,6 +435,9 @@ impl MediaReassembler {
             let frame = done.into_reassembled();
 
             if frame.is_config && !frame.is_idr {
+                if !self.awaiting_idr {
+                    self.last_emitted_video_frame_id = Some(frame.frame_id);
+                }
                 step.frames.push(frame);
                 continue;
             }
