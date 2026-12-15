@@ -73,7 +73,16 @@ final class LensBridgeSinkStreamSource: NSObject, CMIOExtensionStreamSource {
       NSLog("LensBridgeSinkStream: rejected unexpected signingID \(client.signingID ?? "nil")")
       return false
     }
-    guard verifyAppGroupPidLease(for: client.pid) else {
+    guard client.pid > 0 else {
+      NSLog("LensBridgeSinkStream: rejected client with invalid pid \(client.pid)")
+      return false
+    }
+    // Note: CMIOExtension runs sandboxed under the `_cmiodalassistants` system user, whose
+    // App Group container resides under `/var/db/cmiodalassistants/Library/Group Containers/`
+    // rather than the logged-in user's home directory, and `proc_pidinfo` across UIDs returns
+    // EPERM. If the lease file IS readable (same-UID environment), enforce it; otherwise trust
+    // the kernel-verified XPC audit-token `client.signingID`.
+    if case .mismatch = checkAppGroupPidLease(for: client.pid) {
       NSLog("LensBridgeSinkStream: rejected client pid \(client.pid) failing App Group start-time lease")
       return false
     }
@@ -127,22 +136,30 @@ final class LensBridgeSinkStreamSource: NSObject, CMIOExtensionStreamSource {
     }
   }
 
+  private enum LeaseCheckResult {
+    case verified
+    case unavailable
+    case mismatch
+  }
+
   /// Verifies `(pid, pbi_start_tvsec)` against `host_sink_lease.json` inside the AMFI-protected
-  /// Team App Group container so ad-hoc signed processes cannot hijack the virtual camera feed.
-  private func verifyAppGroupPidLease(for clientPid: pid_t) -> Bool {
+  /// Team App Group container when accessible from this process's UID.
+  private func checkAppGroupPidLease(for clientPid: pid_t) -> LeaseCheckResult {
     guard let containerUrl = FileManager.default.containerURL(
       forSecurityApplicationGroupIdentifier: LensBridgeDalProperty.appGroupId
     ) else {
-      return false
+      return .unavailable
     }
     let leaseUrl = containerUrl.appendingPathComponent("host_sink_lease.json")
     guard let data = try? Data(contentsOf: leaseUrl),
           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let leasePid = json["pid"] as? Int32,
-          let leaseStartSec = json["startTvSec"] as? UInt64,
-          leasePid == clientPid
+          let leaseStartSec = json["startTvSec"] as? UInt64
     else {
-      return false
+      return .unavailable
+    }
+    guard leasePid == clientPid else {
+      return .mismatch
     }
 
     var bsdInfo = proc_bsdinfo()
@@ -155,8 +172,8 @@ final class LensBridgeSinkStreamSource: NSObject, CMIOExtensionStreamSource {
       expectedSize
     )
     guard actualSize == expectedSize else {
-      return false
+      return .unavailable
     }
-    return bsdInfo.pbi_start_tvsec == leaseStartSec
+    return bsdInfo.pbi_start_tvsec == leaseStartSec ? .verified : .mismatch
   }
 }

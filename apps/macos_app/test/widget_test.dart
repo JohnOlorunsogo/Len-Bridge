@@ -158,6 +158,59 @@ void main() {
     },
   );
 
+  testWidgets(
+    'treats textureId 0 as unregistered and mounts Texture only for positive IDs',
+    (WidgetTester tester) async {
+      await tester.binding.setSurfaceSize(const Size(1040, 1100));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final bridge = FakeBridgeControllerClient();
+      final zeroTexNative = FakeMacNativeHostClient(previewTextureId: 0);
+      await tester.pumpWidget(
+        buildTestApp(bridge: bridge, native: zeroTexNative),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(Texture), findsNothing);
+
+      final validTexNative = FakeMacNativeHostClient(previewTextureId: 42);
+      await tester.pumpWidget(
+        KeyedSubtree(
+          key: const ValueKey<String>('valid-texture-scope'),
+          child: buildTestApp(bridge: bridge, native: validTexNative),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(Texture), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'shows Virtual Camera Inactive banner on Studio when extension is inactive',
+    (WidgetTester tester) async {
+      await tester.binding.setSurfaceSize(const Size(1040, 1100));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final bridge = FakeBridgeControllerClient();
+      final native = FakeMacNativeHostClient(
+        initialStatus: const MacSystemIntegrationStatus(
+          cameraExtensionStatus: 'needs_provisioning_profile',
+          runningFromApplications: true,
+        ),
+      );
+
+      await tester.pumpWidget(buildTestApp(bridge: bridge, native: native));
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('Virtual Camera Inactive:'), findsOneWidget);
+      await tester.tap(find.text('Setup Virtual Camera'));
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('1. LensBridge Camera System Extension'),
+        findsOneWidget,
+      );
+    },
+  );
+
   testWidgets('renders cleanly without layout overflow at 2.0x text scaling', (
     WidgetTester tester,
   ) async {

@@ -2,9 +2,11 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:lensbridge_ffi/lensbridge_ffi.dart';
 import 'package:lensbridge_ui/lensbridge_ui.dart';
 
+import '../../services/macos_native_channel.dart';
 import '../../state/macos_studio_providers.dart';
 import 'live_preview_card.dart';
 
@@ -31,6 +33,9 @@ class StudioControlsView extends ConsumerWidget {
     );
     final diagnosticActive = ref.watch(
       macStudioProvider.select((MacStudioState s) => s.diagnosticFeedEnabled),
+    );
+    final integration = ref.watch(
+      macStudioProvider.select((MacStudioState s) => s.integrationStatus),
     );
     final ctrl = ref.read(macStudioProvider.notifier);
 
@@ -63,6 +68,13 @@ class StudioControlsView extends ConsumerWidget {
             onToggleTorch: ctrl.toggleTorch,
             onToggleOledBlackout: ctrl.toggleOledBlackout,
           ),
+          if (!integration.isCameraExtensionActive) ...<Widget>[
+            const SizedBox(height: LensBridgeSpacing.lg),
+            _VirtualCameraInactiveBanner(
+              integration: integration,
+              onOpenExtensions: () => context.go('/onboarding'),
+            ),
+          ],
           const SizedBox(height: LensBridgeSpacing.lg),
           _ContinuityEffectsSection(
             effects: effects,
@@ -70,6 +82,102 @@ class StudioControlsView extends ConsumerWidget {
                 unawaited(ctrl.updateEffects(next)),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _VirtualCameraInactiveBanner extends StatelessWidget {
+  const _VirtualCameraInactiveBanner({
+    required this.integration,
+    required this.onOpenExtensions,
+  });
+
+  final MacSystemIntegrationStatus integration;
+  final VoidCallback onOpenExtensions;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: scheme.outline),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(LensBridgeSpacing.md),
+        child: Wrap(
+          spacing: LensBridgeSpacing.md,
+          runSpacing: LensBridgeSpacing.sm,
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: <Widget>[
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 620),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Icon(
+                    Icons.videocam_off_outlined,
+                    size: 20,
+                    color: scheme.onSurface,
+                  ),
+                  const SizedBox(width: LensBridgeSpacing.sm),
+                  Flexible(
+                    child: Text(
+                      'Virtual Camera Inactive: '
+                      '${integration.extensionStatusLabel}',
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        color: scheme.onSurface,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Semantics(
+              button: true,
+              label: 'Open Extensions setup to activate LensBridge Camera',
+              excludeSemantics: true,
+              child: Material(
+                color: scheme.primary,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(12),
+                  onTap: onOpenExtensions,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      minWidth: 64,
+                      minHeight: 48,
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: LensBridgeSpacing.md,
+                        vertical: LensBridgeSpacing.sm,
+                      ),
+                      child: Center(
+                        widthFactor: 1,
+                        child: Text(
+                          'Setup Virtual Camera',
+                          style: theme.textTheme.labelLarge?.copyWith(
+                            color: scheme.onPrimary,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

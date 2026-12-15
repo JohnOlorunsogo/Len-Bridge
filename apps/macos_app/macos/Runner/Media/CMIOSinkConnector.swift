@@ -65,10 +65,10 @@ final class CMIOSinkConnector {
         return
       }
 
-      let pts =
-        hostPtsNs > 0
-        ? CMTime(value: CMTimeValue(hostPtsNs), timescale: 1_000_000_000)
-        : CMClockGetTime(CMClockGetHostTimeClock())
+      // CMIOExtension Sink & Source streams use `clockType: .hostTime` (`CMClockGetHostTimeClock`),
+      // so always stamp outgoing buffers in the host-time clock domain rather than Rust's
+      // process-relative `Instant` epoch.
+      let pts = CMClockGetTime(CMClockGetHostTimeClock())
 
       var timing = CMSampleTimingInfo(
         duration: CMTime(value: 1, timescale: 60),

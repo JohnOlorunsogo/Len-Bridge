@@ -31,6 +31,7 @@ echo "[LensBridge] Refreshing Flutter macOS ephemeral config (${CONFIGURATION}).
 )
 
 echo "[LensBridge] Attempting provisioned System Extension build (-allowProvisioningUpdates, Team A94Y64M4JL)..."
+PROVISIONED_BUILD=false
 if (
   cd "${ROOT_DIR}/apps/macos_app/macos"
   xcodebuild \
@@ -43,12 +44,13 @@ if (
     DEVELOPMENT_TEAM=A94Y64M4JL \
     build
 ); then
+  PROVISIONED_BUILD=true
   echo "[LensBridge] Provisioned build succeeded with Team A94Y64M4JL System Extension profile."
 else
-  echo "[LensBridge] WARN: Xcode Automatic Provisioning could not contact Apple Developer Portal."
+  echo "[LensBridge] WARN: Xcode Automatic Provisioning failed (no Xcode Apple ID account or missing macOS profile)."
   echo "[LensBridge]       Sign in under Xcode -> Settings -> Accounts (Team A94Y64M4JL) to register"
   echo "[LensBridge]       com.tekskillz.lensbridge & com.tekskillz.lensbridge.cameraextension."
-  echo "[LensBridge]       Falling back to local Apple Development debug bundle..."
+  echo "[LensBridge]       Falling back to local Apple Development debug bundle (in-app preview only)..."
   CONFIGURATION="Debug"
   (
     cd "${ROOT_DIR}/apps/macos_app"
@@ -63,10 +65,18 @@ if [[ ! -d "${APP_BUNDLE}" ]]; then
 fi
 
 DEST_APP="/Applications/LensBridge.app"
-echo "[LensBridge] Installing ${APP_BUNDLE} -> ${DEST_APP} for sysextd registration..."
+echo "[LensBridge] Installing ${APP_BUNDLE} -> ${DEST_APP}..."
 rm -rf "${DEST_APP}"
 ditto "${APP_BUNDLE}" "${DEST_APP}"
 
-echo "[LensBridge] Launching ${DEST_APP} --activate-camera-extension..."
-open -a "${DEST_APP}" --args --activate-camera-extension
-echo "[LensBridge] Approve LensBridge in System Settings -> General -> Login Items & Extensions -> Camera Extensions."
+if [[ "${PROVISIONED_BUILD}" == "true" ]]; then
+  echo "[LensBridge] Launching ${DEST_APP} --activate-camera-extension..."
+  open -a "${DEST_APP}" --args --activate-camera-extension
+  echo "[LensBridge] Approve LensBridge in System Settings -> General -> Login Items & Extensions -> Camera Extensions."
+else
+  echo "[LensBridge] Launching ${DEST_APP} (Debug preview-only build; CameraExtension NOT provisioned)..."
+  open -a "${DEST_APP}"
+  echo "[LensBridge] NOTE: 'LensBridge Camera' will NOT appear in Zoom/FaceTime/OBS until you sign in to"
+  echo "[LensBridge]       Xcode -> Settings -> Accounts (Team A94Y64M4JL) and re-run:"
+  echo "[LensBridge]       ./scripts/install_sysext.sh Release"
+fi
