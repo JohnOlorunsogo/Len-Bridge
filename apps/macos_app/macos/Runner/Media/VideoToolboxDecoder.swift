@@ -174,9 +174,18 @@ final class VideoToolboxDecoder {
     ) { [weak self] status, _, imageBuffer, _, _ in
       guard let self else { return }
       guard status == noErr, let imageBuffer else {
-        if self.loggedDecodeErrors < 8 {
-          self.loggedDecodeErrors += 1
-          NSLog("LensBridge VideoToolboxDecoder: async frame decode failed (\(status))")
+        self.decodeQueue.async { [weak self] in
+          guard let self else { return }
+          if self.loggedDecodeErrors < 8 {
+            self.loggedDecodeErrors += 1
+            NSLog("LensBridge VideoToolboxDecoder: async frame decode failed (\(status))")
+          }
+          if (status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr),
+            let activeSession = self.session
+          {
+            VTDecompressionSessionInvalidate(activeSession)
+            self.session = nil
+          }
         }
         return
       }

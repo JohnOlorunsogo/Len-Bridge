@@ -43,9 +43,6 @@ final class PreviewTextureBridge: NSObject, FlutterTexture {
       self.ciContext = CIContext()
     }
     super.init()
-    if let textureRegistry {
-      _ = ensureRegistered(using: textureRegistry)
-    }
   }
 
   deinit {
@@ -71,6 +68,7 @@ final class PreviewTextureBridge: NSObject, FlutterTexture {
     if registeredId > 0 {
       textureRegistry = resolvedRegistry
       textureId = registeredId
+      NSLog("LensBridge PreviewTextureBridge: registered FlutterTexture id=\(registeredId)")
       bufferLock.lock()
       let hasBufferedFrame = latestPixelBuffer != nil
       bufferLock.unlock()
@@ -79,6 +77,7 @@ final class PreviewTextureBridge: NSObject, FlutterTexture {
       }
       return registeredId
     }
+    NSLog("LensBridge PreviewTextureBridge: register(self) returned \(registeredId) (engine not ready)")
     textureId = -1
     return -1
   }
