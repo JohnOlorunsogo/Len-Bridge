@@ -23,6 +23,7 @@ final class VideoToolboxDecoder {
   private var cachedVps = Data()
   private var cachedSps = Data()
   private var cachedPps = Data()
+  private var loggedDecodeErrors: Int = 0
   private let onDecodedFrame: DecodedFrameHandler
 
   init(onDecodedFrame: @escaping DecodedFrameHandler) {
@@ -171,12 +172,25 @@ final class VideoToolboxDecoder {
       flags: [._1xRealTimePlayback, ._EnableAsynchronousDecompression],
       infoFlagsOut: &infoFlags
     ) { [weak self] status, _, imageBuffer, _, _ in
-      guard status == noErr, let imageBuffer else { return }
-      self?.onDecodedFrame(imageBuffer, hostPtsNs, rotationQuadrant, mirrorHorizontal)
+      guard let self else { return }
+      guard status == noErr, let imageBuffer else {
+        if self.loggedDecodeErrors < 8 {
+          self.loggedDecodeErrors += 1
+          NSLog("LensBridge VideoToolboxDecoder: async frame decode failed (\(status))")
+        }
+        return
+      }
+      self.onDecodedFrame(imageBuffer, hostPtsNs, rotationQuadrant, mirrorHorizontal)
     }
-    if decodeStatus == kVTInvalidSessionErr {
-      VTDecompressionSessionInvalidate(session)
-      self.session = nil
+    if decodeStatus != noErr {
+      if loggedDecodeErrors < 8 {
+        loggedDecodeErrors += 1
+        NSLog("LensBridge VideoToolboxDecoder: VTDecompressionSessionDecodeFrame failed (\(decodeStatus))")
+      }
+      if decodeStatus == kVTInvalidSessionErr || decodeStatus == kVTVideoDecoderMalfunctionErr {
+        VTDecompressionSessionInvalidate(session)
+        self.session = nil
+      }
     }
   }
 

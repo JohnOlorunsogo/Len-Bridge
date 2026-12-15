@@ -251,6 +251,16 @@ class MacStudioController extends Notifier<MacStudioState> {
       state = state.copyWith(telemetry: snap);
       unawaited(_syncMenuBarSummary(snap));
     }
+    if (snap.phase.isStreaming && state.previewTextureId <= 0) {
+      unawaited(_ensurePreviewTextureId());
+    }
+  }
+
+  Future<void> _ensurePreviewTextureId() async {
+    final id = await ref.read(macNativeClientProvider).getPreviewTextureId();
+    if (id > 0 && id != state.previewTextureId) {
+      state = state.copyWith(previewTextureId: id);
+    }
   }
 
   /// Re-scans attached Samsung, Redmi, and Android USB/ADB devices.
@@ -350,10 +360,14 @@ class MacStudioController extends Notifier<MacStudioState> {
   /// `CMIOExtension` Sink.
   Future<void> toggleDiagnosticPattern() async {
     final next = !state.diagnosticFeedEnabled;
-    await ref
-        .read(macNativeClientProvider)
-        .setDiagnosticTestPattern(enabled: next);
+    final native = ref.read(macNativeClientProvider);
+    var texId = state.previewTextureId;
+    if (next && texId <= 0) {
+      texId = await native.getPreviewTextureId();
+    }
+    await native.setDiagnosticTestPattern(enabled: next);
     state = state.copyWith(
+      previewTextureId: texId,
       diagnosticFeedEnabled: next,
       statusBanner: next
           ? 'Streaming 30fps IOSurface diagnostic feed to LensBridge Camera.'

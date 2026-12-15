@@ -16,6 +16,7 @@ final class LensBridgeHostCoordinator: NSObject, OSSystemExtensionRequestDelegat
   static let installedAudioHalPath = "/Library/Audio/Plug-Ins/HAL/LensBridgeAudio.driver"
 
   private weak var hostWindow: NSWindow?
+  private var pluginRegistrar: FlutterPluginRegistrar?
   private var statusItem: NSStatusItem?
   private var statusSummaryMenuItem: NSMenuItem?
   private var methodChannel: FlutterMethodChannel?
@@ -35,7 +36,11 @@ final class LensBridgeHostCoordinator: NSObject, OSSystemExtensionRequestDelegat
     setupMenuBarStatusItem()
 
     let registrar = flutterViewController.registrar(forPlugin: "LensBridgeHostCoordinator")
-    let preview = PreviewTextureBridge(textureRegistry: registrar.textures)
+    self.pluginRegistrar = registrar
+    let preview = PreviewTextureBridge(
+      textureRegistry: registrar.textures,
+      registryProvider: { [weak self] in self?.pluginRegistrar?.textures }
+    )
     self.previewBridge = preview
 
     let channel = FlutterMethodChannel(
@@ -83,7 +88,8 @@ final class LensBridgeHostCoordinator: NSObject, OSSystemExtensionRequestDelegat
   private func handleMethodCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     switch call.method {
     case "getPreviewTextureId":
-      result(previewBridge?.textureId ?? -1)
+      let id = previewBridge?.ensureRegistered(using: pluginRegistrar?.textures) ?? -1
+      result(id)
 
     case "getSystemIntegrationStatus":
       refreshExtensionPresenceStatus()

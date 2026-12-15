@@ -34,7 +34,7 @@ class LivePreviewCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final hasLiveSurface =
-        textureId >= 0 && (telemetry.phase.isStreaming || diagnosticActive);
+        textureId > 0 && (telemetry.phase.isStreaming || diagnosticActive);
     final peerLabel = telemetry.pairedDeviceName ?? 'Awaiting Android Camera';
     final formatLabel =
         '${telemetry.requestedWidth}x${telemetry.requestedHeight}'

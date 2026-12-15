@@ -13,6 +13,7 @@ import Metal
 /// pixel buffer on Metal so live camera preview always renders smoothly.
 final class PreviewTextureBridge: NSObject, FlutterTexture {
   private weak var textureRegistry: FlutterTextureRegistry?
+  private var registryProvider: (() -> FlutterTextureRegistry?)?
   private(set) var textureId: Int64 = -1
 
   private let bufferLock = NSLock()
@@ -24,8 +25,12 @@ final class PreviewTextureBridge: NSObject, FlutterTexture {
   private var bgraPoolWidth: Int = 0
   private var bgraPoolHeight: Int = 0
 
-  init(textureRegistry: FlutterTextureRegistry) {
+  init(
+    textureRegistry: FlutterTextureRegistry? = nil,
+    registryProvider: (() -> FlutterTextureRegistry?)? = nil
+  ) {
     self.textureRegistry = textureRegistry
+    self.registryProvider = registryProvider
     if let dev = MTLCreateSystemDefaultDevice() {
       self.ciContext = CIContext(
         mtlDevice: dev,
@@ -38,13 +43,44 @@ final class PreviewTextureBridge: NSObject, FlutterTexture {
       self.ciContext = CIContext()
     }
     super.init()
-    self.textureId = textureRegistry.register(self)
+    if let textureRegistry {
+      _ = ensureRegistered(using: textureRegistry)
+    }
   }
 
   deinit {
-    if textureId >= 0 {
+    if textureId > 0 {
       textureRegistry?.unregisterTexture(textureId)
     }
+  }
+
+  /// Registers this `FlutterTexture` on the platform (main) thread once the Flutter engine is live.
+  /// `FlutterTextureRegistry.register(_:)` returns `0` if called before the engine starts (e.g.
+  /// inside `MainFlutterWindow.awakeFromNib()`), so callers must treat `<= 0` as unregistered and
+  /// retry once Dart is running.
+  @discardableResult
+  func ensureRegistered(using registry: FlutterTextureRegistry? = nil) -> Int64 {
+    if textureId > 0 {
+      return textureId
+    }
+    let resolvedRegistry = registry ?? textureRegistry ?? registryProvider?()
+    guard let resolvedRegistry else {
+      return -1
+    }
+    let registeredId = resolvedRegistry.register(self)
+    if registeredId > 0 {
+      textureRegistry = resolvedRegistry
+      textureId = registeredId
+      bufferLock.lock()
+      let hasBufferedFrame = latestPixelBuffer != nil
+      bufferLock.unlock()
+      if hasBufferedFrame {
+        resolvedRegistry.textureFrameAvailable(registeredId)
+      }
+      return registeredId
+    }
+    textureId = -1
+    return -1
   }
 
   /// Publishes a newly decoded & processed `IOSurface` `CVPixelBuffer` to the Flutter preview texture.
@@ -62,10 +98,11 @@ final class PreviewTextureBridge: NSObject, FlutterTexture {
     latestPixelBuffer = displayBuffer
     bufferLock.unlock()
 
-    let id = textureId
-    if id >= 0 {
-      DispatchQueue.main.async { [weak self] in
-        self?.textureRegistry?.textureFrameAvailable(id)
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      let id = self.textureId > 0 ? self.textureId : self.ensureRegistered()
+      if id > 0 {
+        self.textureRegistry?.textureFrameAvailable(id)
       }
     }
   }
