@@ -111,26 +111,30 @@ final class LensBridgeSinkStreamSource: NSObject, CMIOExtensionStreamSource {
     guard isConsuming else { return }
     stream.consumeSampleBuffer(from: client) {
       [weak self] sampleBuffer, sequenceNumber, discontinuity, hasMoreSampleBuffers, error in
-      guard let self, self.isConsuming else { return }
+      guard let self else { return }
+      self.sinkQueue.async { [weak self] in
+        guard let self, self.isConsuming, self.activeClient === client else { return }
 
-      if let sampleBuffer, error == nil {
-        let hostTimeNs = DispatchTime.now().uptimeNanoseconds
-        // CRITICAL: Notify Host App's CMSimpleQueue that the buffer slot was consumed!
-        let scheduled = CMIOExtensionScheduledOutput(
-          sequenceNumber: sequenceNumber,
-          hostTimeInNanoseconds: hostTimeNs
-        )
-        self.stream.notifyScheduledOutputChanged(scheduled)
+        if let sampleBuffer, error == nil {
+          let hostTimeNs = DispatchTime.now().uptimeNanoseconds
+          // CRITICAL: Notify Host App's CMSimpleQueue that the buffer slot was consumed!
+          let scheduled = CMIOExtensionScheduledOutput(
+            sequenceNumber: sequenceNumber,
+            hostTimeInNanoseconds: hostTimeNs
+          )
+          self.stream.notifyScheduledOutputChanged(scheduled)
 
-        // Zero-copy IOSurface forward straight to public Source stream!
-        self.deviceSource?.forwardLiveSinkSampleBuffer(sampleBuffer, hostTimeNs: hostTimeNs)
-      }
+          // Zero-copy IOSurface forward straight to public Source stream!
+          self.deviceSource?.forwardLiveSinkSampleBuffer(sampleBuffer, hostTimeNs: hostTimeNs)
+        }
 
-      if hasMoreSampleBuffers {
-        self.consumeNextBuffer(from: client)
-      } else {
-        self.sinkQueue.asyncAfter(deadline: .now() + .milliseconds(2)) { [weak self] in
-          self?.consumeNextBuffer(from: client)
+        if hasMoreSampleBuffers {
+          self.consumeNextBuffer(from: client)
+        } else {
+          self.sinkQueue.asyncAfter(deadline: .now() + .milliseconds(2)) { [weak self] in
+            guard let self, self.isConsuming, self.activeClient === client else { return }
+            self.consumeNextBuffer(from: client)
+          }
         }
       }
     }

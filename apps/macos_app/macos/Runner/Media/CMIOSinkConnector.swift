@@ -1,13 +1,15 @@
+import CoreImage
 import CoreMedia
 import CoreMediaIO
 import CoreVideo
 import Darwin
 import Foundation
+import Metal
 
 /// Connects the unsandboxed Hardened-Runtime Host App to `"LensBridge Camera"`'s sandboxed
 /// `CMIOExtension` Sink stream, maintains the AMFI App Group PID + start-time lease
 /// (`host_sink_lease.json`), observes `4cc_clnt_glob_0000` / `4cc_fmti_glob_0000` DAL consumer
-/// demand, and pushes `CMClockGetHostTimeClock()`-stamped `IOSurface` `CMSampleBuffer`s.
+/// demand, and pushes `CMClockGetHostTimeClock()`-stamped NV12 `IOSurface` `CMSampleBuffer`s.
 final class CMIOSinkConnector {
   private static let appGroupId = "A94Y64M4JL.com.tekskillz.lensbridge"
   private static let targetCameraName = "LensBridge Camera"
@@ -16,37 +18,57 @@ final class CMIOSinkConnector {
   private static let fourCcFormatInfo: CMIOObjectPropertySelector = 0x666D_7469
 
   private let ioQueue = DispatchQueue(label: "com.tekskillz.lensbridge.cmio.connector")
+  private let ciContext: CIContext
+  private var nv12Pool: CVPixelBufferPool?
+  private var nv12PoolWidth: Int = 0
+  private var nv12PoolHeight: Int = 0
+
   private var deviceId: CMIODeviceID = 0
+  private var observedDeviceId: CMIODeviceID = 0
+  private var observingHardwareDevices = false
   private var sinkStreamId: CMIOStreamID = 0
   private var sinkQueue: CMSimpleQueue?
   private var sinkStarted = false
 
+  init() {
+    if let dev = MTLCreateSystemDefaultDevice() {
+      self.ciContext = CIContext(
+        mtlDevice: dev,
+        options: [
+          .workingColorSpace: CGColorSpace(name: CGColorSpace.itur_709) as Any,
+          .cacheIntermediates: false,
+        ]
+      )
+    } else {
+      self.ciContext = CIContext()
+    }
+  }
+
   func start() {
     writeAppGroupHostPidLease()
     ioQueue.async { [weak self] in
-      self?.discoverAndAttachSinkStream()
+      guard let self else { return }
+      self.observeHardwareDeviceChangesLocked()
+      self.discoverAndAttachSinkStream()
     }
   }
 
   func stop() {
     ioQueue.sync {
-      if sinkStarted && deviceId != 0 && sinkStreamId != 0 {
-        CMIODeviceStopStream(deviceId, sinkStreamId)
-      }
-      sinkStarted = false
-      sinkQueue = nil
+      resetSinkAttachmentLocked()
     }
   }
 
   /// Enqueues an `IOSurface`-backed `CVPixelBuffer` stamped onto `CMClockGetHostTimeClock()`
-  /// into the `CMIOExtension` Sink stream queue.
+  /// into the `CMIOExtension` Sink stream queue. Converts non-NV12 buffers (e.g. `32BGRA`
+  /// diagnostic test frames) to `420v` NV12 so the buffer matches `LensBridgeExtensionProvider`.
   func enqueueFrame(_ pixelBuffer: CVPixelBuffer, hostPtsNs: UInt64) {
     ioQueue.async { [weak self] in
       guard let self else { return }
-      if self.sinkStreamId == 0 || self.sinkQueue == nil {
+      if !self.sinkStarted || self.sinkStreamId == 0 || self.sinkQueue == nil {
         self.discoverAndAttachSinkStream()
       }
-      guard let queue = self.sinkQueue else { return }
+      guard self.sinkStarted, let queue = self.sinkQueue else { return }
 
       // Never block or overflow if the 2-slot Sink queue is momentarily full.
       let cap = CMSimpleQueueGetCapacity(queue)
@@ -54,11 +76,22 @@ final class CMIOSinkConnector {
         return
       }
 
+      let nv12Buffer: CVPixelBuffer
+      if CVPixelBufferGetPixelFormatType(pixelBuffer)
+        == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+      {
+        nv12Buffer = pixelBuffer
+      } else if let converted = self.convertToNv12SurfaceLocked(pixelBuffer) {
+        nv12Buffer = converted
+      } else {
+        return
+      }
+
       var formatDesc: CMVideoFormatDescription?
       guard
         CMVideoFormatDescriptionCreateForImageBuffer(
           allocator: kCFAllocatorDefault,
-          imageBuffer: pixelBuffer,
+          imageBuffer: nv12Buffer,
           formatDescriptionOut: &formatDesc
         ) == noErr, let formatDesc
       else {
@@ -79,7 +112,7 @@ final class CMIOSinkConnector {
       guard
         CMSampleBufferCreateForImageBuffer(
           allocator: kCFAllocatorDefault,
-          imageBuffer: pixelBuffer,
+          imageBuffer: nv12Buffer,
           dataReady: true,
           makeDataReadyCallback: nil,
           refcon: nil,
@@ -91,9 +124,94 @@ final class CMIOSinkConnector {
         return
       }
 
+      // Transfer +1 ownership to CoreMediaIO's Sink CMSimpleQueue; CoreMediaIO releases the
+      // sample buffer after consuming it. Only release here if enqueue itself fails.
       let retained = Unmanaged.passRetained(sampleBuffer).toOpaque()
       if CMSimpleQueueEnqueue(queue, element: retained) != noErr {
         Unmanaged<CMSampleBuffer>.fromOpaque(retained).release()
+      }
+    }
+  }
+
+  private func convertToNv12SurfaceLocked(_ src: CVPixelBuffer) -> CVPixelBuffer? {
+    let width = CVPixelBufferGetWidth(src)
+    let height = CVPixelBufferGetHeight(src)
+    guard width > 0 && height > 0 else { return nil }
+
+    if nv12Pool == nil || nv12PoolWidth != width || nv12PoolHeight != height {
+      let poolAttrs: [CFString: Any] = [
+        kCVPixelBufferPoolMinimumBufferCountKey: 3
+      ]
+      let bufferAttrs: [CFString: Any] = [
+        kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        kCVPixelBufferWidthKey: width,
+        kCVPixelBufferHeightKey: height,
+        kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+        kCVPixelBufferMetalCompatibilityKey: true,
+      ]
+      var created: CVPixelBufferPool?
+      if CVPixelBufferPoolCreate(
+        kCFAllocatorDefault,
+        poolAttrs as CFDictionary,
+        bufferAttrs as CFDictionary,
+        &created
+      ) == kCVReturnSuccess {
+        nv12Pool = created
+        nv12PoolWidth = width
+        nv12PoolHeight = height
+      }
+    }
+
+    guard let pool = nv12Pool else { return nil }
+    var dst: CVPixelBuffer?
+    guard
+      CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &dst) == kCVReturnSuccess,
+      let dst
+    else {
+      return nil
+    }
+
+    ciContext.render(
+      CIImage(cvPixelBuffer: src),
+      to: dst,
+      bounds: CGRect(x: 0, y: 0, width: width, height: height),
+      colorSpace: CGColorSpace(name: CGColorSpace.itur_709)
+    )
+    return dst
+  }
+
+  private func resetSinkAttachmentLocked() {
+    if sinkStarted && deviceId != 0 && sinkStreamId != 0 {
+      CMIODeviceStopStream(deviceId, sinkStreamId)
+    }
+    sinkStarted = false
+    sinkQueue = nil
+    sinkStreamId = 0
+  }
+
+  private func observeHardwareDeviceChangesLocked() {
+    guard !observingHardwareDevices else { return }
+    observingHardwareDevices = true
+    var addr = CMIOObjectPropertyAddress(
+      mSelector: CMIOObjectPropertySelector(kCMIOHardwarePropertyDevices),
+      mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
+      mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
+    )
+    CMIOObjectAddPropertyListenerBlock(
+      CMIOObjectID(kCMIOObjectSystemObject),
+      &addr,
+      ioQueue
+    ) { [weak self] _, _ in
+      guard let self else { return }
+      let currentDev = self.findLensBridgeDeviceId()
+      if currentDev == nil {
+        self.resetSinkAttachmentLocked()
+        self.deviceId = 0
+        self.observedDeviceId = 0
+        lensbridge_notify_dal_demand(0, 1920, 1080, 60)
+      } else if let currentDev, currentDev != self.deviceId || !self.sinkStarted {
+        self.resetSinkAttachmentLocked()
+        self.attachToCameraDevice(currentDev)
       }
     }
   }
@@ -191,36 +309,44 @@ final class CMIOSinkConnector {
 
   private func attachToCameraDevice(_ dev: CMIODeviceID) {
     self.deviceId = dev
-    observeDemandProperties(on: dev)
+    if observedDeviceId != dev {
+      observedDeviceId = dev
+      observeDemandProperties(on: dev)
+    }
     pollAndForwardDemandProperties(on: dev)
 
     // In CoreMediaIO (host-centric naming), CMIOExtensionStreamDirection.sink maps to
     // kCMIODevicePropertyScopeOutput (kCMIOStreamPropertyDirection == 0), while the public
     // .source capture stream read by Zoom/FaceTime is kCMIODevicePropertyScopeInput (direction == 1).
     guard let sinkId = findSinkStreamId(on: dev) else {
+      NSLog("LensBridge CMIOSinkConnector: could not locate Sink stream on device \(dev)")
       return
     }
 
+    // CoreMediaIO requires a non-NULL queueAlteredProc to return a non-nil CMSimpleQueue for a
+    // Sink stream, and CoreMediaIO itself releases each consumed CMSampleBuffer after XPC send.
+    // Do NOT call Unmanaged<CMSampleBuffer>.fromOpaque(token).release() here (double-release crash).
     var queueUnmanaged: Unmanaged<CMSimpleQueue>?
     let copyStatus = CMIOStreamCopyBufferQueue(
       sinkId,
-      { _, token, _ in
-        if let token {
-          Unmanaged<CMSampleBuffer>.fromOpaque(token).release()
-        }
-      },
+      { _, _, _ in },
       nil,
       &queueUnmanaged
     )
     guard copyStatus == kCMIOHardwareNoError, let queue = queueUnmanaged?.takeRetainedValue() else {
+      NSLog("LensBridge CMIOSinkConnector: CMIOStreamCopyBufferQueue failed (\(copyStatus))")
+      return
+    }
+
+    let startStatus = CMIODeviceStartStream(dev, sinkId)
+    guard startStatus == kCMIOHardwareNoError else {
+      NSLog("LensBridge CMIOSinkConnector: CMIODeviceStartStream failed (\(startStatus))")
       return
     }
 
     self.sinkStreamId = sinkId
     self.sinkQueue = queue
-    if CMIODeviceStartStream(dev, sinkId) == kCMIOHardwareNoError {
-      self.sinkStarted = true
-    }
+    self.sinkStarted = true
   }
 
   private func findSinkStreamId(on dev: CMIODeviceID) -> CMIOStreamID? {
