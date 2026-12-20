@@ -638,11 +638,7 @@ impl BridgeRuntime {
         }
 
         for frame in step.frames {
-            let mapped_ns = clk.map_capture_pts_us_to_mac_ns(
-                frame.capture_pts_us,
-                now_ns,
-                frame.clock_discontinuity,
-            );
+            let mapped_ns = map_frame_pts_to_mac_ns(clk, &frame, now_ns);
             match frame.stream_id {
                 StreamId::Video => {
                     if let Ok(unpacked) = unpack_video_access_unit(&frame.payload) {
@@ -1300,6 +1296,11 @@ impl BridgeRuntime {
             let (m, s) = conv.convert_annex_b(annex_b).map_err(|e| e.to_string())?;
             (m, s.to_vec())
         };
+        // A partial config buffer (e.g. H.264 csd-0 with SPS but no PPS yet) is only cached by
+        // the converter; its wire form is the bare flags byte. Sending it would waste a frame_id.
+        if wire_slice.len() <= 1 {
+            return Ok(0);
+        }
 
         let (_fid, datagrams) = active
             .packetizer
@@ -1594,6 +1595,23 @@ impl BridgeRuntime {
     }
 }
 
+/// Maps a reassembled frame's Android capture PTS onto the Mac host clock.
+///
+/// Config-only video frames (parameter sets / SEI) carry no picture and are often stamped
+/// with a placeholder PTS (Android `onOutputFormatChanged`). Feeding one to the clock
+/// synchronizer would anchor the whole session's timeline to it, so they bypass it.
+fn map_frame_pts_to_mac_ns(
+    clk: &mut KalmanClockSynchronizer,
+    frame: &lensbridge_transport::reassembly::ReassembledFrame,
+    now_ns: u64,
+) -> u64 {
+    let config_only = frame.stream_id == StreamId::Video && frame.is_config && !frame.is_idr;
+    if config_only {
+        return now_ns;
+    }
+    clk.map_capture_pts_us_to_mac_ns(frame.capture_pts_us, now_ns, frame.clock_discontinuity)
+}
+
 /// Queues `env` for the control writer thread and wakes it immediately.
 fn push_control(g: &mut RuntimeInner, env: ControlEnvelope) {
     g.control_tx_queue.push_back(env);
@@ -1740,5 +1758,64 @@ mod tests {
         // Frames stop: the received rate must drop to 0 instead of freezing.
         thread::sleep(Duration::from_millis(1_050));
         assert_eq!(mac.snapshot_status().received_fps, 0.0);
+    }
+
+    fn reassembled(is_idr: bool, is_config: bool, pts_us: u64) -> lensbridge_transport::reassembly::ReassembledFrame {
+        lensbridge_transport::reassembly::ReassembledFrame {
+            stream_id: StreamId::Video,
+            codec: WireCodecId::Hevc,
+            frame_id: 0,
+            capture_pts_us: pts_us,
+            is_idr,
+            is_config,
+            rotation: RotationQuadrant::Deg0,
+            mirror_horizontal: false,
+            clock_discontinuity: false,
+            recovered_via_fec: false,
+            payload: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn config_only_frame_with_placeholder_pts_does_not_anchor_the_clock() {
+        let mut clk = KalmanClockSynchronizer::default();
+        let now_ns = 1_000_000_000u64;
+        // onOutputFormatChanged config stamped 0, then the real IDR ~5000 s after boot.
+        assert_eq!(map_frame_pts_to_mac_ns(&mut clk, &reassembled(false, true, 0), now_ns), now_ns);
+        let idr_ns = map_frame_pts_to_mac_ns(
+            &mut clk,
+            &reassembled(true, true, 5_000_000_000),
+            now_ns + 2_000_000,
+        );
+        let skew = idr_ns as i128 - (now_ns + 2_000_000) as i128;
+        assert!(
+            skew.abs() < 50_000_000,
+            "IDR must map near its arrival time, got {skew} ns away"
+        );
+    }
+
+    #[test]
+    fn partial_h264_config_buffer_is_cached_but_not_sent() {
+        let mac = BridgeRuntime::new_for_test();
+        let android = BridgeRuntime::new_for_test();
+        mac.init_node("Cfg Mac".into(), None, None, true).expect("init mac");
+        android.init_node("Cfg Phone".into(), None, None, false).expect("init phone");
+        let ticket = mac.create_qr_ticket(vec!["127.0.0.1".into()]).expect("qr");
+        android
+            .pair_android_from_qr(ticket.qr_uri, "Cfg Phone".into())
+            .expect("pair");
+
+        let sps = [0u8, 0, 0, 1, 0x67, 0x42, 0x00, 0x1F];
+        let pps = [0u8, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80];
+        // csd-0 alone: SPS without PPS produces no wire content.
+        assert_eq!(
+            android.push_android_encoded_video(&sps, 1, true, false, 0, false),
+            Ok(0)
+        );
+        // csd-1 completes the parameter sets: SPS+PPS are sent.
+        let sent = android
+            .push_android_encoded_video(&pps, 1, true, false, 0, false)
+            .expect("send");
+        assert!(sent >= 1);
     }
 }

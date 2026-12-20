@@ -28,12 +28,19 @@ mod tests {
     static CALLBACK_FRAMES: AtomicU32 = AtomicU32::new(0);
 
     extern "C" fn test_video_sink_cb(_ctx: *mut c_void, frame: *const LensBridgeVideoFrameView) {
+        // The native sink is process-global, so frames from other tests' runtimes running in
+        // parallel can arrive here too. Count only the HEVC IDR this test sends. (Never panic:
+        // this runs inside an `extern "C"` callback where unwinding aborts the process.)
         let view = unsafe { &*frame };
-        assert_eq!(view.codec_id, 0);
-        assert!(view.is_idr);
-        assert!(view.vps_len > 0 && view.sps_len > 0 && view.pps_len > 0);
-        assert!(view.hvcc_nals_len > 4);
-        CALLBACK_FRAMES.fetch_add(1, Ordering::SeqCst);
+        let is_expected_idr = view.codec_id == 0
+            && view.is_idr
+            && view.vps_len > 0
+            && view.sps_len > 0
+            && view.pps_len > 0
+            && view.hvcc_nals_len > 4;
+        if is_expected_idr {
+            CALLBACK_FRAMES.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     #[test]
