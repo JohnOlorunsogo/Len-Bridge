@@ -152,6 +152,8 @@
 				<string>A94Y64M4JL</string>
 				<key>GENERATE_INFOPLIST_FILE</key>
 				<string>YES</string>
+				<key>MACOSX_DEPLOYMENT_TARGET</key>
+				<string>13.0</string>
 				<key>MARKETING_VERSION</key>
 				<string>1.0</string>
 				<key>PRODUCT_BUNDLE_IDENTIFIER</key>
@@ -182,6 +184,8 @@
 				<string>A94Y64M4JL</string>
 				<key>GENERATE_INFOPLIST_FILE</key>
 				<string>YES</string>
+				<key>MACOSX_DEPLOYMENT_TARGET</key>
+				<string>13.0</string>
 				<key>MARKETING_VERSION</key>
 				<string>1.0</string>
 				<key>PRODUCT_BUNDLE_IDENTIFIER</key>
@@ -212,6 +216,8 @@
 				<string>A94Y64M4JL</string>
 				<key>GENERATE_INFOPLIST_FILE</key>
 				<string>YES</string>
+				<key>MACOSX_DEPLOYMENT_TARGET</key>
+				<string>13.0</string>
 				<key>MARKETING_VERSION</key>
 				<string>1.0</string>
 				<key>PRODUCT_BUNDLE_IDENTIFIER</key>

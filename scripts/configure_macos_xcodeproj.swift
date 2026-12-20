@@ -344,6 +344,8 @@ for cfgId in [idRunnerTestsDebug, idRunnerTestsRelease, idRunnerTestsProfile] {
     bs["TEST_HOST"] = "$(BUILT_PRODUCTS_DIR)/LensBridge.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/LensBridge"
     bs["CODE_SIGN_IDENTITY"] = "Apple Development"
     bs["DEVELOPMENT_TEAM"] = "A94Y64M4JL"
+    // Match the app's deployment target so `@testable import LensBridge` compiles.
+    bs["MACOSX_DEPLOYMENT_TARGET"] = "13.0"
     cfg["buildSettings"] = bs
     objects[cfgId] = cfg
   }
