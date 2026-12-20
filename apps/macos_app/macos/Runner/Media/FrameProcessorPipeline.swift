@@ -41,6 +41,12 @@ final class FrameProcessorPipeline {
   private let stateLock = NSLock()
   private var effects = MacContinuityEffectsState()
 
+  /// Serializes `processFrame`. It is called from the VideoToolbox output callback and from the
+  /// diagnostic test-pattern timer on a global queue; the tracking state, cached Vision mask,
+  /// reused `VNGeneratePersonSegmentationRequest`, pixel-buffer pools and MetalFX scaler below
+  /// are all mutated per frame and are not thread-safe.
+  private let frameLock = NSLock()
+
   // Center Stage 15 Hz Vision face tracking + critically damped spring state
   private var frameCounter: UInt64 = 0
   private var targetCropNormalized = CGRect(x: 0.0, y: 0.0, width: 1.0, height: 1.0)
@@ -120,6 +126,8 @@ final class FrameProcessorPipeline {
       return inputBuffer
     }
 
+    frameLock.lock()
+    defer { frameLock.unlock() }
     frameCounter &+= 1
     let workingInput: CVPixelBuffer =
       fx.superResolution4k
