@@ -230,7 +230,9 @@ impl MediaPacketizer {
                     stream_id: meta.stream_id,
                     rotation: meta.rotation,
                     codec: meta.codec,
-                    parity_present: !xor_buf.is_empty(),
+                    // Frame-level flag: one parity packet follows every full data block, so the
+                    // receiver can map pkt_idx <-> packet_seq even for a lone final-block packet.
+                    parity_present: emit_fec,
                     packet_seq,
                     frame_id,
                     pkt_idx,

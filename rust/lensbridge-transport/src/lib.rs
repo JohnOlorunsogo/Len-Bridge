@@ -376,6 +376,69 @@ mod tests {
     }
 
     #[test]
+    fn micro_nack_targets_exact_seqs_when_parity_or_lone_final_packet_arrives_first() {
+        let key = [0x3Cu8; 32];
+        let tag = 0x4C44;
+        let sealer =
+            StatelessMediaSealer::new(MediaCipherSuite::Aes256Gcm, &key, 1, MediaDirection::AndroidToMac);
+        let opener =
+            StatelessMediaOpener::new(MediaCipherSuite::Aes256Gcm, &key, 1, MediaDirection::AndroidToMac);
+        let mut packetizer = MediaPacketizer::new(tag, sealer);
+        let mut reassembler = MediaReassembler::new(tag, opener, ReassemblerConfig::default());
+        let meta = OutboundFrameMeta {
+            stream_id: StreamId::Video,
+            codec: WireCodecId::Hevc,
+            capture_pts_us: 3_000_000,
+            is_idr: true,
+            is_config: false,
+            rotation: RotationQuadrant::Deg0,
+            mirror_horizontal: false,
+            clock_discontinuity: false,
+            enable_xor_fec: true,
+        };
+        let chunk = crate::pacer::MAX_FEC_PROTECTED_CHUNK_BYTES;
+        let nack_for = |reassembler: &mut MediaReassembler, now: u64| -> Vec<u32> {
+            reassembler
+                .poll_timers(now)
+                .actions
+                .into_iter()
+                .find_map(|a| match a {
+                    RecoveryAction::SendMicroNack { missing_packet_seqs, .. } => Some(missing_packet_seqs),
+                    _ => None,
+                })
+                .expect("Micro-NACK expected")
+        };
+
+        // Frame A: 20 data packets (blocks of 16 + 4). Only block-1 parity, then data idx 16, arrive.
+        let (_, a) = packetizer.packetize_frame(meta, &vec![0x11; chunk * 20]).unwrap();
+        let data_a: Vec<_> = a.iter().filter(|p| !p.is_fec_parity).collect();
+        let parity_a: Vec<_> = a.iter().filter(|p| p.is_fec_parity).collect();
+        assert_eq!((data_a.len(), parity_a.len()), (20, 2));
+        reassembler.ingest_packet(0, &parity_a[1].bytes).unwrap();
+        reassembler.ingest_packet(0, &data_a[16].bytes).unwrap();
+        let expected: Vec<u32> = data_a
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 16)
+            .map(|(_, p)| p.packet_seq)
+            .collect();
+        assert_eq!(nack_for(&mut reassembler, 5_000), expected);
+
+        // Frame B: 17 data packets; the final block holds one packet and has no parity of its own.
+        let mut reassembler = MediaReassembler::new(
+            tag,
+            StatelessMediaOpener::new(MediaCipherSuite::Aes256Gcm, &key, 1, MediaDirection::AndroidToMac),
+            ReassemblerConfig::default(),
+        );
+        let (_, b) = packetizer.packetize_frame(meta, &vec![0x22; chunk * 17]).unwrap();
+        let data_b: Vec<_> = b.iter().filter(|p| !p.is_fec_parity).collect();
+        assert_eq!(data_b.len(), 17);
+        reassembler.ingest_packet(0, &data_b[16].bytes).unwrap();
+        let expected: Vec<u32> = data_b[..16].iter().map(|p| p.packet_seq).collect();
+        assert_eq!(nack_for(&mut reassembler, 5_000), expected);
+    }
+
+    #[test]
     fn mid_stream_config_frame_preserves_subsequent_pframe_continuity() {
         let key = [0x55u8; 32];
         let tag = 0x4C42;

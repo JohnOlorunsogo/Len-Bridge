@@ -14,7 +14,7 @@ use crate::TransportError;
 use crate::header::{
     MEDIA_HEADER_BYTES, MEDIA_TAG_BYTES, MediaPacketHeader, RotationQuadrant, StreamId, WireCodecId,
 };
-use crate::pacer::FEC_PARITY_META_BYTES;
+use crate::pacer::{FEC_BLOCK_MAX_DATA_PKTS, FEC_PARITY_META_BYTES};
 
 /// Maximum number of concurrent in-flight frames buffered per stream.
 pub const MAX_INFLIGHT_FRAMES: usize = 16;
@@ -76,18 +76,41 @@ struct InFlightFrame {
     nack_sent: bool,
 }
 
+/// Offset of data packet `idx` from the frame's first `packet_seq`.
+///
+/// When FEC is on, `MediaPacketizer` emits one parity packet after every full
+/// `FEC_BLOCK_MAX_DATA_PKTS` data block, so each earlier block shifts later data by one.
+fn data_seq_offset(idx: usize, fec_interleaved: bool) -> u32 {
+    let parity_before = if fec_interleaved { idx / FEC_BLOCK_MAX_DATA_PKTS } else { 0 };
+    (idx + parity_before) as u32
+}
+
+/// Offset of the parity packet protecting the block that starts at `block_start`.
+fn parity_seq_offset(block_start: usize, total_data_pkts: usize) -> u32 {
+    let block_end = (block_start + FEC_BLOCK_MAX_DATA_PKTS).min(total_data_pkts);
+    (block_end + block_start / FEC_BLOCK_MAX_DATA_PKTS) as u32
+}
+
+/// Derives the frame's first `packet_seq` from any one of its data or parity packets.
+fn base_packet_seq_from(hdr: &MediaPacketHeader) -> Option<u32> {
+    let offset = if hdr.is_fec_parity {
+        if !hdr.parity_present {
+            return None;
+        }
+        parity_seq_offset(hdr.pkt_idx as usize, hdr.total_data_pkts as usize)
+    } else {
+        data_seq_offset(hdr.pkt_idx as usize, hdr.parity_present)
+    };
+    Some(hdr.packet_seq.wrapping_sub(offset))
+}
+
 impl InFlightFrame {
     fn new(now_mono_us: u64, hdr: MediaPacketHeader) -> Self {
         let total = hdr.total_data_pkts as usize;
-        let base_est = if !hdr.is_fec_parity {
-            Some(hdr.packet_seq.wrapping_sub(hdr.pkt_idx as u32))
-        } else {
-            None
-        };
         Self {
             first_seen_mono_us: now_mono_us,
             header_template: hdr,
-            base_packet_seq_estimate: base_est,
+            base_packet_seq_estimate: base_packet_seq_from(&hdr),
             chunks: vec![None; total],
             received_count: 0,
             parity_blocks: Vec::new(),
@@ -96,12 +119,9 @@ impl InFlightFrame {
         }
     }
 
-    fn insert_data(&mut self, pkt_idx: u16, packet_seq: u32, data: Vec<u8>) {
+    fn insert_data(&mut self, pkt_idx: u16, data: Vec<u8>) {
         let idx = pkt_idx as usize;
         if idx < self.chunks.len() && self.chunks[idx].is_none() {
-            if self.base_packet_seq_estimate.is_none() {
-                self.base_packet_seq_estimate = Some(packet_seq.wrapping_sub(pkt_idx as u32));
-            }
             self.chunks[idx] = Some(data);
             self.received_count += 1;
         }
@@ -158,18 +178,13 @@ impl InFlightFrame {
         let Some(base_seq) = self.base_packet_seq_estimate else {
             return Vec::new();
         };
-        // Note: when FEC parity packets are interleaved after every 16 data packets, each full
-        // 16-data-packet block shifts subsequent data packet_seqs by +1. Account for interleaved
-        // parity slots accurately:
-        let parity_interleaved = self.header_template.parity_present && self.chunks.len() >= 2;
-        let mut out = Vec::new();
-        for (idx, slot) in self.chunks.iter().enumerate() {
-            if slot.is_none() {
-                let parity_before = if parity_interleaved { idx / 16 } else { 0 };
-                out.push(base_seq.wrapping_add((idx + parity_before) as u32));
-            }
-        }
-        out
+        let fec = self.header_template.parity_present;
+        self.chunks
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.is_none())
+            .map(|(idx, _)| base_seq.wrapping_add(data_seq_offset(idx, fec)))
+            .collect()
     }
 
     fn into_reassembled(self) -> ReassembledFrame {
@@ -361,24 +376,12 @@ impl MediaReassembler {
             }
         }
 
-        // adjusts base_packet_seq_estimate accurately when parity packets are interleaved:
         let entry = self
             .inflight_video
             .entry(header.frame_id)
             .or_insert_with(|| InFlightFrame::new(now_mono_us, header));
-
-        if !header.is_fec_parity && entry.base_packet_seq_estimate.is_some() {
-            let parity_interleaved = header.parity_present && header.total_data_pkts >= 2;
-            let parity_before = if parity_interleaved {
-                (header.pkt_idx as usize) / 16
-            } else {
-                0
-            };
-            entry.base_packet_seq_estimate = Some(
-                header
-                    .packet_seq
-                    .wrapping_sub((header.pkt_idx as usize + parity_before) as u32),
-            );
+        if entry.base_packet_seq_estimate.is_none() {
+            entry.base_packet_seq_estimate = base_packet_seq_from(&header);
         }
 
         apply_packet_to_frame(entry, &header, plaintext)?;
@@ -541,7 +544,7 @@ fn apply_packet_to_frame(
             data_xor,
         });
     } else {
-        entry.insert_data(header.pkt_idx, header.packet_seq, plaintext);
+        entry.insert_data(header.pkt_idx, plaintext);
     }
     entry.try_fec_recover();
     Ok(())
