@@ -50,7 +50,10 @@ pub struct FfiSessionStatus {
     pub requested_height: u32,
     pub requested_fps: u32,
     pub bitrate_kbps: u32,
+    /// Frame rate of the Android hardware encoder (reported by the phone when read on macOS).
     pub encoded_fps: f32,
+    /// Frame rate the macOS host actually receives and decodes (`0` on Android).
+    pub received_fps: f32,
     pub rtt_us: u32,
     pub packet_loss_ppm: u32,
     pub battery_percent: u32,

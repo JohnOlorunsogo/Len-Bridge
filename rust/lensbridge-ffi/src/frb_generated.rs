@@ -283,6 +283,7 @@ let mut var_requestedHeight = <u32>::sse_decode(deserializer);
 let mut var_requestedFps = <u32>::sse_decode(deserializer);
 let mut var_bitrateKbps = <u32>::sse_decode(deserializer);
 let mut var_encodedFps = <f32>::sse_decode(deserializer);
+let mut var_receivedFps = <f32>::sse_decode(deserializer);
 let mut var_rttUs = <u32>::sse_decode(deserializer);
 let mut var_packetLossPpm = <u32>::sse_decode(deserializer);
 let mut var_batteryPercent = <u32>::sse_decode(deserializer);
@@ -295,7 +296,7 @@ let mut var_torchEnabled = <bool>::sse_decode(deserializer);
 let mut var_deskViewEnabled = <bool>::sse_decode(deserializer);
 let mut var_oledBlackoutEnabled = <bool>::sse_decode(deserializer);
 let mut var_stationaryMountActive = <bool>::sse_decode(deserializer);
-return crate::api::FfiSessionStatus{phase: var_phase, paired_device_name: var_pairedDeviceName, active_transport: var_activeTransport, cmio_consumer_count: var_cmioConsumerCount, requested_width: var_requestedWidth, requested_height: var_requestedHeight, requested_fps: var_requestedFps, bitrate_kbps: var_bitrateKbps, encoded_fps: var_encodedFps, rtt_us: var_rttUs, packet_loss_ppm: var_packetLossPpm, battery_percent: var_batteryPercent, is_charging: var_isCharging, thermal_state: var_thermalState, active_lens_id: var_activeLensId, active_zoom_ratio: var_activeZoomRatio, exposure_ev: var_exposureEv, torch_enabled: var_torchEnabled, desk_view_enabled: var_deskViewEnabled, oled_blackout_enabled: var_oledBlackoutEnabled, stationary_mount_active: var_stationaryMountActive};}
+return crate::api::FfiSessionStatus{phase: var_phase, paired_device_name: var_pairedDeviceName, active_transport: var_activeTransport, cmio_consumer_count: var_cmioConsumerCount, requested_width: var_requestedWidth, requested_height: var_requestedHeight, requested_fps: var_requestedFps, bitrate_kbps: var_bitrateKbps, encoded_fps: var_encodedFps, received_fps: var_receivedFps, rtt_us: var_rttUs, packet_loss_ppm: var_packetLossPpm, battery_percent: var_batteryPercent, is_charging: var_isCharging, thermal_state: var_thermalState, active_lens_id: var_activeLensId, active_zoom_ratio: var_activeZoomRatio, exposure_ev: var_exposureEv, torch_enabled: var_torchEnabled, desk_view_enabled: var_deskViewEnabled, oled_blackout_enabled: var_oledBlackoutEnabled, stationary_mount_active: var_stationaryMountActive};}
                 }
                 
                 impl SseDecode for Vec<String> {
@@ -502,6 +503,7 @@ self.requested_height.into_into_dart().into_dart(),
 self.requested_fps.into_into_dart().into_dart(),
 self.bitrate_kbps.into_into_dart().into_dart(),
 self.encoded_fps.into_into_dart().into_dart(),
+self.received_fps.into_into_dart().into_dart(),
 self.rtt_us.into_into_dart().into_dart(),
 self.packet_loss_ppm.into_into_dart().into_dart(),
 self.battery_percent.into_into_dart().into_dart(),
@@ -589,6 +591,7 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::FfiSessionStatus> for crate::
 <u32>::sse_encode(self.requested_fps, serializer);
 <u32>::sse_encode(self.bitrate_kbps, serializer);
 <f32>::sse_encode(self.encoded_fps, serializer);
+<f32>::sse_encode(self.received_fps, serializer);
 <u32>::sse_encode(self.rtt_us, serializer);
 <u32>::sse_encode(self.packet_loss_ppm, serializer);
 <u32>::sse_encode(self.battery_percent, serializer);

@@ -562,6 +562,7 @@ class TelemetrySnapshot {
     this.requestedFps = 60,
     this.bitrateKbps = 10000,
     this.encodedFps = 0.0,
+    this.receivedFps = 0.0,
     this.rttMs = 0.0,
     this.packetLossPercent = 0.0,
     this.batteryPercent = 100,
@@ -590,6 +591,7 @@ class TelemetrySnapshot {
         requestedFps: (json['requestedFps'] as num?)?.toInt() ?? 60,
         bitrateKbps: (json['bitrateKbps'] as num?)?.toInt() ?? 10000,
         encodedFps: (json['encodedFps'] as num?)?.toDouble() ?? 0.0,
+        receivedFps: (json['receivedFps'] as num?)?.toDouble() ?? 0.0,
         rttMs: (json['rttMs'] as num?)?.toDouble() ?? 0.0,
         packetLossPercent:
             (json['packetLossPercent'] as num?)?.toDouble() ?? 0.0,
@@ -629,8 +631,13 @@ class TelemetrySnapshot {
   /// Current target bitrate in `kbps`.
   final int bitrateKbps;
 
-  /// Measured live frame rate.
+  /// Frame rate of the Android hardware encoder (as reported by the phone).
   final double encodedFps;
+
+  /// Frame rate the Mac actually receives and decodes (`0` on Android).
+  ///
+  /// Use this, not [encodedFps], to tell whether video is reaching the Mac.
+  final double receivedFps;
 
   /// Round-trip latency in milliseconds.
   final double rttMs;
@@ -682,6 +689,7 @@ class TelemetrySnapshot {
     'requestedFps': requestedFps,
     'bitrateKbps': bitrateKbps,
     'encodedFps': encodedFps,
+    'receivedFps': receivedFps,
     'rttMs': rttMs,
     'packetLossPercent': packetLossPercent,
     'batteryPercent': batteryPercent,
@@ -707,6 +715,7 @@ class TelemetrySnapshot {
     int? requestedFps,
     int? bitrateKbps,
     double? encodedFps,
+    double? receivedFps,
     double? rttMs,
     double? packetLossPercent,
     int? batteryPercent,
@@ -729,6 +738,7 @@ class TelemetrySnapshot {
     requestedFps: requestedFps ?? this.requestedFps,
     bitrateKbps: bitrateKbps ?? this.bitrateKbps,
     encodedFps: encodedFps ?? this.encodedFps,
+    receivedFps: receivedFps ?? this.receivedFps,
     rttMs: rttMs ?? this.rttMs,
     packetLossPercent: packetLossPercent ?? this.packetLossPercent,
     batteryPercent: batteryPercent ?? this.batteryPercent,
@@ -756,6 +766,7 @@ class TelemetrySnapshot {
           other.requestedFps == requestedFps &&
           other.bitrateKbps == bitrateKbps &&
           other.encodedFps == encodedFps &&
+          other.receivedFps == receivedFps &&
           other.rttMs == rttMs &&
           other.packetLossPercent == packetLossPercent &&
           other.batteryPercent == batteryPercent &&
@@ -780,6 +791,7 @@ class TelemetrySnapshot {
     requestedFps,
     bitrateKbps,
     encodedFps,
+    receivedFps,
     rttMs,
     packetLossPercent,
     batteryPercent,

@@ -41,7 +41,14 @@ class DiagnosticsView extends ConsumerWidget {
         'Target Video Bitrate',
         '${telemetry.bitrateMbps.toStringAsFixed(1)} Mbps',
       ),
-      ('Measured Frame Rate', '${telemetry.encodedFps.toStringAsFixed(1)} FPS'),
+      (
+        'Received Frame Rate (Mac)',
+        '${telemetry.receivedFps.toStringAsFixed(1)} FPS',
+      ),
+      (
+        'Phone Encoder Frame Rate',
+        '${telemetry.encodedFps.toStringAsFixed(1)} FPS',
+      ),
       ('Kalman RTT Estimate', '${telemetry.rttMs.toStringAsFixed(2)} ms'),
       (
         'Residual Packet Loss',

@@ -7,15 +7,24 @@ import '../theme/lensbridge_theme.dart';
 /// bitrate, RTT latency, and phone battery/thermal health with tabular figures.
 class TelemetryPillStrip extends StatelessWidget {
   /// Creates a [TelemetryPillStrip].
-  const TelemetryPillStrip({required this.snapshot, super.key});
+  const TelemetryPillStrip({
+    required this.snapshot,
+    this.showReceivedFps = false,
+    super.key,
+  });
 
   /// Real-time Continuity telemetry snapshot to render.
   final TelemetrySnapshot snapshot;
 
+  /// Shows the frame rate the Mac actually receives instead of the phone's
+  /// encoder rate. Set on macOS so a stalled stream never reads as live.
+  final bool showReceivedFps;
+
   @override
   Widget build(BuildContext context) {
     final isLive = snapshot.phase.isStreaming;
-    final fpsText = '${snapshot.encodedFps.toStringAsFixed(0)} FPS';
+    final fps = showReceivedFps ? snapshot.receivedFps : snapshot.encodedFps;
+    final fpsText = '${fps.toStringAsFixed(0)} FPS';
     final mbpsText = '${snapshot.bitrateMbps.toStringAsFixed(1)} Mbps';
     final rttText = '${snapshot.rttMs.toStringAsFixed(1)} ms';
     final batteryLabel = snapshot.isCharging

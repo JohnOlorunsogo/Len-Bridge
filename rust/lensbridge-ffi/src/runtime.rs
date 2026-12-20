@@ -78,7 +78,12 @@ struct RuntimeInner {
     rtt_us: u32,
     packet_loss_ppm: u32,
     bitrate_kbps: u32,
+    /// Video frame rate measured on this node: frames encoded and sent (Android) or frames
+    /// received and handed to VideoToolbox (macOS). Reads as 0 once frames stop arriving.
     fps: f32,
+    /// Encoder frame rate reported by the paired Android phone in `DeviceTelemetry` (macOS only).
+    peer_encoded_fps: f32,
+    last_video_frame_at: Option<Instant>,
     active_lens_id: String,
     active_zoom_ratio: f32,
     exposure_ev: f32,
@@ -128,6 +133,8 @@ impl BridgeRuntime {
                 packet_loss_ppm: 0,
                 bitrate_kbps: 10_000,
                 fps: 0.0,
+                peer_encoded_fps: 0.0,
+                last_video_frame_at: None,
                 active_lens_id: "0".to_string(),
                 active_zoom_ratio: 1.0,
                 exposure_ev: 0.0,
@@ -554,6 +561,7 @@ impl BridgeRuntime {
             return;
         }
         g.fps = 0.0;
+        g.peer_encoded_fps = 0.0;
         g.video_fps_frame_count = 0;
         let cmds = g.session.on_active_transport_disconnected();
         enqueue_session_commands(&mut g, cmds, self.mono_us());
@@ -572,7 +580,9 @@ impl BridgeRuntime {
             g.rtt_us = t.rtt_us;
             g.packet_loss_ppm = t.packet_loss_ppm;
             g.bitrate_kbps = t.bitrate_kbps;
-            g.fps = t.encoded_fps;
+            // Keep the phone's encoder rate separate: it must never mask a Mac that is
+            // receiving nothing.
+            g.peer_encoded_fps = t.encoded_fps;
             g.stationary_mount_active = t.stationary_mount_active;
             g.active_lens_id = t.active_lens_id;
             g.active_zoom_ratio = t.active_zoom_ratio;
@@ -1025,6 +1035,7 @@ impl BridgeRuntime {
             );
             g.session.on_client_disconnected();
             g.fps = 0.0;
+            g.peer_encoded_fps = 0.0;
             g.video_fps_frame_count = 0;
             if was_streaming {
                 g.android_hw_commands
@@ -1052,6 +1063,7 @@ impl BridgeRuntime {
     fn record_video_frame_for_fps(&self) {
         let mut g = self.inner.lock().expect("runtime mutex");
         g.video_fps_frame_count = g.video_fps_frame_count.saturating_add(1);
+        g.last_video_frame_at = Some(Instant::now());
         let elapsed = g.video_fps_window_start.elapsed();
         if elapsed >= Duration::from_millis(500) {
             let secs = elapsed.as_secs_f32().max(0.001);
@@ -1112,6 +1124,7 @@ impl BridgeRuntime {
                 let mut g = self.inner.lock().expect("runtime mutex");
                 g.session.on_client_stream_stopped();
                 g.fps = 0.0;
+                g.peer_encoded_fps = 0.0;
                 g.video_fps_frame_count = 0;
                 g.android_hw_commands
                     .push_back(FfiAndroidHardwareCommand {
@@ -1488,6 +1501,16 @@ impl BridgeRuntime {
             ThermalStatus::Critical => "critical",
         };
         let demand = g.session.demand();
+        let local_fps = match g.last_video_frame_at {
+            Some(t) if t.elapsed() < Duration::from_secs(1) => g.fps,
+            _ => 0.0,
+        };
+        let is_host = self.listeners_running.load(Ordering::SeqCst);
+        let (encoded_fps, received_fps) = if is_host {
+            (g.peer_encoded_fps, local_fps)
+        } else {
+            (local_fps, 0.0)
+        };
         FfiSessionStatus {
             phase: phase_str.to_string(),
             paired_device_name: g.paired_peer_name.clone(),
@@ -1497,7 +1520,8 @@ impl BridgeRuntime {
             requested_height: demand.requested_height,
             requested_fps: demand.requested_fps,
             bitrate_kbps: g.bitrate_kbps,
-            encoded_fps: g.fps,
+            encoded_fps,
+            received_fps,
             rtt_us: g.rtt_us,
             packet_loss_ppm: g.packet_loss_ppm,
             battery_percent: g.battery_percent,
@@ -1678,4 +1702,43 @@ pub(crate) fn make_desk_view_payload(enabled: bool, tilt_deg: f32) -> Payload {
 
 pub(crate) fn make_oled_blackout_payload(enabled: bool) -> Payload {
     Payload::SetOledBlackout(SetOledBlackout { enabled })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mac_received_fps_comes_from_decoded_frames_not_phone_telemetry() {
+        let mac = BridgeRuntime::new_for_test();
+        mac.init_node("FPS Mac".into(), None, None, true)
+            .expect("init mac");
+
+        // The phone claims 60 fps, but nothing has reached the Mac.
+        mac.handle_inbound_host_envelope(ControlEnvelope {
+            seq: 1,
+            sent_mono_us: 0,
+            payload: Some(Payload::DeviceTelemetry(lensbridge_proto::DeviceTelemetry {
+                encoded_fps: 60.0,
+                ..Default::default()
+            })),
+        });
+        let s = mac.snapshot_status();
+        assert_eq!(s.encoded_fps, 60.0);
+        assert_eq!(s.received_fps, 0.0, "telemetry must not masquerade as received video");
+
+        // ~60 fps of decoded frames for just over one measurement window.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(520) {
+            mac.record_video_frame_for_fps();
+            thread::sleep(Duration::from_millis(16));
+        }
+        let s = mac.snapshot_status();
+        assert!(s.received_fps > 30.0, "received_fps {}", s.received_fps);
+        assert_eq!(s.encoded_fps, 60.0);
+
+        // Frames stop: the received rate must drop to 0 instead of freezing.
+        thread::sleep(Duration::from_millis(1_050));
+        assert_eq!(mac.snapshot_status().received_fps, 0.0);
+    }
 }

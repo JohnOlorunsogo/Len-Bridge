@@ -56,7 +56,10 @@ class StudioControlsView extends ConsumerWidget {
           const SizedBox(height: LensBridgeSpacing.lg),
           HairlineSectionCard(
             title: 'Continuity Link Telemetry',
-            child: TelemetryPillStrip(snapshot: telemetry),
+            child: TelemetryPillStrip(
+              snapshot: telemetry,
+              showReceivedFps: true,
+            ),
           ),
           const SizedBox(height: LensBridgeSpacing.lg),
           _HardwareControlsCard(

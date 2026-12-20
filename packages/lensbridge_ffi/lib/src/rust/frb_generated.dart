@@ -758,8 +758,8 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
   FfiSessionStatus dco_decode_ffi_session_status(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 21)
-      throw Exception('unexpected arr length: expect 21 but see ${arr.length}');
+    if (arr.length != 22)
+      throw Exception('unexpected arr length: expect 22 but see ${arr.length}');
     return FfiSessionStatus(
       phase: dco_decode_String(arr[0]),
       pairedDeviceName: dco_decode_opt_String(arr[1]),
@@ -770,18 +770,19 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
       requestedFps: dco_decode_u_32(arr[6]),
       bitrateKbps: dco_decode_u_32(arr[7]),
       encodedFps: dco_decode_f_32(arr[8]),
-      rttUs: dco_decode_u_32(arr[9]),
-      packetLossPpm: dco_decode_u_32(arr[10]),
-      batteryPercent: dco_decode_u_32(arr[11]),
-      isCharging: dco_decode_bool(arr[12]),
-      thermalState: dco_decode_String(arr[13]),
-      activeLensId: dco_decode_String(arr[14]),
-      activeZoomRatio: dco_decode_f_32(arr[15]),
-      exposureEv: dco_decode_f_32(arr[16]),
-      torchEnabled: dco_decode_bool(arr[17]),
-      deskViewEnabled: dco_decode_bool(arr[18]),
-      oledBlackoutEnabled: dco_decode_bool(arr[19]),
-      stationaryMountActive: dco_decode_bool(arr[20]),
+      receivedFps: dco_decode_f_32(arr[9]),
+      rttUs: dco_decode_u_32(arr[10]),
+      packetLossPpm: dco_decode_u_32(arr[11]),
+      batteryPercent: dco_decode_u_32(arr[12]),
+      isCharging: dco_decode_bool(arr[13]),
+      thermalState: dco_decode_String(arr[14]),
+      activeLensId: dco_decode_String(arr[15]),
+      activeZoomRatio: dco_decode_f_32(arr[16]),
+      exposureEv: dco_decode_f_32(arr[17]),
+      torchEnabled: dco_decode_bool(arr[18]),
+      deskViewEnabled: dco_decode_bool(arr[19]),
+      oledBlackoutEnabled: dco_decode_bool(arr[20]),
+      stationaryMountActive: dco_decode_bool(arr[21]),
     );
   }
 
@@ -962,6 +963,7 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
     var var_requestedFps = sse_decode_u_32(deserializer);
     var var_bitrateKbps = sse_decode_u_32(deserializer);
     var var_encodedFps = sse_decode_f_32(deserializer);
+    var var_receivedFps = sse_decode_f_32(deserializer);
     var var_rttUs = sse_decode_u_32(deserializer);
     var var_packetLossPpm = sse_decode_u_32(deserializer);
     var var_batteryPercent = sse_decode_u_32(deserializer);
@@ -984,6 +986,7 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
       requestedFps: var_requestedFps,
       bitrateKbps: var_bitrateKbps,
       encodedFps: var_encodedFps,
+      receivedFps: var_receivedFps,
       rttUs: var_rttUs,
       packetLossPpm: var_packetLossPpm,
       batteryPercent: var_batteryPercent,
@@ -1180,6 +1183,7 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
     sse_encode_u_32(self.requestedFps, serializer);
     sse_encode_u_32(self.bitrateKbps, serializer);
     sse_encode_f_32(self.encodedFps, serializer);
+    sse_encode_f_32(self.receivedFps, serializer);
     sse_encode_u_32(self.rttUs, serializer);
     sse_encode_u_32(self.packetLossPpm, serializer);
     sse_encode_u_32(self.batteryPercent, serializer);

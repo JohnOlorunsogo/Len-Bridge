@@ -82,10 +82,17 @@ class _ActiveConnectionCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final peer = telemetry.pairedDeviceName ?? 'Android Camera';
-    final statusText = telemetry.phase.isStreaming
-        ? 'Live · ${telemetry.transport.label} · '
-              '${telemetry.encodedFps.toStringAsFixed(0)} fps'
-        : 'Connected (Standby) · ${telemetry.transport.label}';
+    final String statusText;
+    if (!telemetry.phase.isStreaming) {
+      statusText = 'Connected (Standby) · ${telemetry.transport.label}';
+    } else if (telemetry.receivedFps > 0) {
+      statusText =
+          'Live · ${telemetry.transport.label} · '
+          '${telemetry.receivedFps.toStringAsFixed(0)} fps';
+    } else {
+      statusText =
+          'Streaming · ${telemetry.transport.label} · waiting for video';
+    }
 
     return HairlineSectionCard(
       title: 'Active Phone Connection',

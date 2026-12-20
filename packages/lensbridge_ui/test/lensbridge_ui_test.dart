@@ -128,4 +128,31 @@ void main() {
       },
     );
   }
+
+  testWidgets(
+    'macOS pill strip shows received FPS, not the phone encoder FPS',
+    (WidgetTester tester) async {
+      const stalled = TelemetrySnapshot(
+        phase: ContinuityPhase.streamingWifi,
+        transport: ConnectionTransport.wifi5Ghz,
+        encodedFps: 60,
+        receivedFps: 0,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: LensBridgeTheme.dark(),
+          home: const Scaffold(
+            body: Column(
+              children: <Widget>[
+                TelemetryPillStrip(snapshot: stalled, showReceivedFps: true),
+                TelemetryPillStrip(snapshot: stalled),
+              ],
+            ),
+          ),
+        ),
+      );
+      expect(find.text('0 FPS'), findsOneWidget);
+      expect(find.text('60 FPS'), findsOneWidget);
+    },
+  );
 }

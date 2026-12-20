@@ -300,7 +300,12 @@ class FfiSessionStatus {
   final int requestedHeight;
   final int requestedFps;
   final int bitrateKbps;
+
+  /// Frame rate of the Android hardware encoder (reported by the phone when read on macOS).
   final double encodedFps;
+
+  /// Frame rate the macOS host actually receives and decodes (`0` on Android).
+  final double receivedFps;
   final int rttUs;
   final int packetLossPpm;
   final int batteryPercent;
@@ -324,6 +329,7 @@ class FfiSessionStatus {
     required this.requestedFps,
     required this.bitrateKbps,
     required this.encodedFps,
+    required this.receivedFps,
     required this.rttUs,
     required this.packetLossPpm,
     required this.batteryPercent,
@@ -349,6 +355,7 @@ class FfiSessionStatus {
       requestedFps.hashCode ^
       bitrateKbps.hashCode ^
       encodedFps.hashCode ^
+      receivedFps.hashCode ^
       rttUs.hashCode ^
       packetLossPpm.hashCode ^
       batteryPercent.hashCode ^
@@ -376,6 +383,7 @@ class FfiSessionStatus {
           requestedFps == other.requestedFps &&
           bitrateKbps == other.bitrateKbps &&
           encodedFps == other.encodedFps &&
+          receivedFps == other.receivedFps &&
           rttUs == other.rttUs &&
           packetLossPpm == other.packetLossPpm &&
           batteryPercent == other.batteryPercent &&
