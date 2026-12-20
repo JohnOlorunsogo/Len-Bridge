@@ -228,4 +228,48 @@ mod tests {
             android_after.phase
         );
     }
+
+    #[test]
+    fn mac_control_commands_reach_android_without_waiting_on_socket_reads() {
+        let mac = crate::runtime::BridgeRuntime::new_for_test();
+        let android = crate::runtime::BridgeRuntime::new_for_test();
+        mac.init_node("Latency Mac".into(), None, None, true).expect("init mac");
+        android
+            .init_node("Latency Phone".into(), None, None, false)
+            .expect("init android");
+        let ticket = mac.create_qr_ticket(vec!["127.0.0.1".into()]).expect("qr");
+        android
+            .pair_android_from_qr(ticket.qr_uri, "Latency Phone".into())
+            .expect("pair");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let _ = android.drain_android_commands();
+
+        // Android only sends telemetry once a second, so the Mac's control socket is idle. A
+        // Micro-NACK or PLI queued now must go out immediately, not after a read timeout.
+        let mut latencies = Vec::new();
+        for i in 0..10 {
+            let lens = format!("{}", i % 3);
+            let start = std::time::Instant::now();
+            mac.enqueue_camera_control(crate::runtime::make_set_lens_payload(lens.clone(), 1.0));
+            loop {
+                if android
+                    .drain_android_commands()
+                    .iter()
+                    .any(|c| c.command_type == "set_lens" && c.lens_id == lens)
+                {
+                    break;
+                }
+                assert!(start.elapsed() < std::time::Duration::from_secs(1), "command never arrived");
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            latencies.push(start.elapsed());
+            std::thread::sleep(std::time::Duration::from_millis(7));
+        }
+        latencies.sort();
+        let median = latencies[latencies.len() / 2];
+        assert!(
+            median < std::time::Duration::from_millis(5),
+            "median control latency {median:?} must stay well under the 4 ms NACK + frame-hold budget"
+        );
+    }
 }

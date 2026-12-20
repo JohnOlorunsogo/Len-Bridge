@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -87,6 +87,9 @@ struct RuntimeInner {
     oled_blackout_enabled: bool,
     stationary_mount_active: bool,
     control_tx_queue: VecDeque<ControlEnvelope>,
+    /// Wakes the control writer thread whenever `control_tx_queue` gains an envelope or the
+    /// active control connection changes. Always waited on with the `inner` mutex.
+    control_tx_cv: Arc<Condvar>,
     next_control_seq: u64,
     active_control_gen: u64,
     video_fps_window_start: Instant,
@@ -133,6 +136,7 @@ impl BridgeRuntime {
                 oled_blackout_enabled: false,
                 stationary_mount_active: false,
                 control_tx_queue: VecDeque::new(),
+                control_tx_cv: Arc::new(Condvar::new()),
                 next_control_seq: 1,
                 active_control_gen: 0,
                 video_fps_window_start: Instant::now(),
@@ -292,7 +296,7 @@ impl BridgeRuntime {
     }
 
     fn serve_inbound_control_connection(
-        &self,
+        self: &Arc<Self>,
         mut stream: TcpStream,
         shared_rx: Arc<
             Mutex<Option<(MediaReassembler, KalmanClockSynchronizer, LowLatencyOpusDecoder)>>,
@@ -463,31 +467,34 @@ impl BridgeRuntime {
             conn_gen
         };
 
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
+        // Wake a superseded connection's writer so it exits and closes its socket.
+        {
+            let g = self.inner.lock().expect("runtime mutex");
+            g.control_tx_cv.notify_all();
+        }
+
+        // Writer: flushes control envelopes (Micro-NACKs, PLIs, StartStream...) the moment they
+        // are queued. Reads must never delay these: a Micro-NACK is useless once the reassembler
+        // gives up on the frame.
+        let writer_stream = stream.try_clone().map_err(|e| e.to_string())?;
+        let rt_writer = Arc::clone(self);
+        thread::Builder::new()
+            .name("lensbridge-ctrl-tx".into())
+            .spawn(move || rt_writer.run_control_writer(writer_stream, my_gen))
+            .map_err(|e| e.to_string())?;
+
+        // Reader: the timeout only bounds how long a superseded connection lingers.
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+        let mut tmp = [0u8; 2048];
         loop {
-            // Exit cleanly if a newer control connection has superseded this one.
-            let pending: Vec<ControlEnvelope> = {
-                let mut g = self.inner.lock().expect("runtime mutex");
+            {
+                let g = self.inner.lock().expect("runtime mutex");
                 if g.active_control_gen != my_gen {
-                    return Ok(());
-                }
-                g.control_tx_queue.drain(..).collect()
-            };
-            for env in pending {
-                if let Ok(framed) = encode_framed_envelope(&env) {
-                    if stream.write_all(&framed).is_err() {
-                        self.on_control_link_closed(my_gen);
-                        return Ok(());
-                    }
+                    break;
                 }
             }
-
-            let mut tmp = [0u8; 2048];
             match stream.read(&mut tmp) {
-                Ok(0) => {
-                    self.on_control_link_closed(my_gen);
-                    return Ok(());
-                }
+                Ok(0) => break,
                 Ok(n) => {
                     rx_buf.extend_from_slice(&tmp[..n]);
                     while let Ok(Some(env)) = try_decode_framed_envelope(&mut rx_buf) {
@@ -497,12 +504,48 @@ impl BridgeRuntime {
                 Err(ref e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
                         || e.kind() == std::io::ErrorKind::TimedOut => {}
-                Err(_) => {
-                    self.on_control_link_closed(my_gen);
-                    return Ok(());
-                }
+                Err(_) => break,
             }
         }
+        self.on_control_link_closed(my_gen);
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        Ok(())
+    }
+
+    /// Sends queued control envelopes for connection `my_gen` until it closes or is superseded.
+    fn run_control_writer(&self, mut stream: TcpStream, my_gen: u64) {
+        let mut g = self.inner.lock().expect("runtime mutex");
+        let cv = Arc::clone(&g.control_tx_cv);
+        loop {
+            if g.active_control_gen != my_gen {
+                break;
+            }
+            if g.control_tx_queue.is_empty() {
+                g = cv
+                    .wait_timeout(g, Duration::from_millis(250))
+                    .expect("runtime mutex")
+                    .0;
+                continue;
+            }
+            let batch: Vec<ControlEnvelope> = g.control_tx_queue.drain(..).collect();
+            drop(g);
+            let mut failed = false;
+            for env in batch {
+                if let Ok(framed) = encode_framed_envelope(&env) {
+                    if stream.write_all(&framed).is_err() {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            if failed {
+                self.on_control_link_closed(my_gen);
+                break;
+            }
+            g = self.inner.lock().expect("runtime mutex");
+        }
+        // Unblocks the reader so both halves of this connection exit together.
+        let _ = stream.shutdown(std::net::Shutdown::Both);
     }
 
     fn on_control_link_closed(&self, conn_gen: u64) {
@@ -573,11 +616,14 @@ impl BridgeRuntime {
                         reason: reason.to_string(),
                     }),
                 };
-                g.control_tx_queue.push_back(ControlEnvelope {
-                    seq,
-                    sent_mono_us: now_us,
-                    payload: Some(payload),
-                });
+                push_control(
+                    &mut g,
+                    ControlEnvelope {
+                        seq,
+                        sent_mono_us: now_us,
+                        payload: Some(payload),
+                    },
+                );
             }
         }
 
@@ -1369,11 +1415,14 @@ impl BridgeRuntime {
             _ => {}
         }
         let seq = next_seq(&mut g);
-        g.control_tx_queue.push_back(ControlEnvelope {
-            seq,
-            sent_mono_us: now_us,
-            payload: Some(payload),
-        });
+        push_control(
+            &mut g,
+            ControlEnvelope {
+                seq,
+                sent_mono_us: now_us,
+                payload: Some(payload),
+            },
+        );
     }
 
     pub(crate) fn report_stationary_mount(&self, mounted: bool) {
@@ -1521,6 +1570,12 @@ impl BridgeRuntime {
     }
 }
 
+/// Queues `env` for the control writer thread and wakes it immediately.
+fn push_control(g: &mut RuntimeInner, env: ControlEnvelope) {
+    g.control_tx_queue.push_back(env);
+    g.control_tx_cv.notify_all();
+}
+
 fn next_seq(g: &mut RuntimeInner) -> u64 {
     let s = g.next_control_seq;
     g.next_control_seq = g.next_control_seq.wrapping_add(1);
@@ -1560,11 +1615,14 @@ fn enqueue_session_commands(g: &mut RuntimeInner, cmds: Vec<SessionCommand>, now
         };
         if let Some(p) = payload {
             let seq = next_seq(g);
-            g.control_tx_queue.push_back(ControlEnvelope {
-                seq,
-                sent_mono_us: now_us,
-                payload: Some(p),
-            });
+            push_control(
+                g,
+                ControlEnvelope {
+                    seq,
+                    sent_mono_us: now_us,
+                    payload: Some(p),
+                },
+            );
         }
     }
 }
