@@ -409,14 +409,14 @@ impl MediaReassembler {
             };
             let is_complete = self.inflight_video.get(&first_id).unwrap().is_complete();
             if !is_complete {
-                // Check if a NEWER completed IDR frame is already sitting behind an incomplete older frame!
+                // Check if a NEWER completed IDR frame is already sitting behind an incomplete older
+                // frame. Only a real IDR may skip the gap: a config-only frame (parameter sets or
+                // SEI) carries no picture, so jumping to it would leave later P-frames referencing
+                // the frame that was skipped.
                 let newer_ready_idr = self
                     .inflight_video
                     .iter()
-                    .find(|(_, f)| {
-                        f.is_complete()
-                            && (f.header_template.is_idr || f.header_template.is_config)
-                    })
+                    .find(|(_, f)| f.is_complete() && f.header_template.is_idr)
                     .map(|(&id, _)| id);
 
                 if let Some(idr_id) = newer_ready_idr {
@@ -442,9 +442,18 @@ impl MediaReassembler {
             let frame = done.into_reassembled();
 
             if frame.is_config && !frame.is_idr {
-                if !self.awaiting_idr {
+                // Config-only frames consume a frame_id, so they extend the reference chain only
+                // when they directly follow the last emitted frame. A gap before one means an
+                // earlier frame was lost entirely, and later P-frames would reference it.
+                let contiguous = !self.awaiting_idr
+                    && self.last_emitted_video_frame_id == Some(frame.frame_id.wrapping_sub(1));
+                if contiguous {
                     self.last_emitted_video_frame_id = Some(frame.frame_id);
+                } else if !self.awaiting_idr {
+                    self.awaiting_idr = true;
+                    self.maybe_emit_pli(now_mono_us, "config_after_missing_frame", step);
                 }
+                // Parameter sets are always safe for the decoder.
                 step.frames.push(frame);
                 continue;
             }

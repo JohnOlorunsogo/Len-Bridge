@@ -557,6 +557,77 @@ mod tests {
     }
 
     #[test]
+    fn config_only_frame_after_a_lost_frame_never_validates_the_next_pframe() {
+        let key = [0x56u8; 32];
+        let tag = 0x4C46;
+        let new_pair = || {
+            (
+                MediaPacketizer::new(
+                    tag,
+                    StatelessMediaSealer::new(MediaCipherSuite::Aes256Gcm, &key, 1, MediaDirection::AndroidToMac),
+                ),
+                MediaReassembler::new(
+                    tag,
+                    StatelessMediaOpener::new(MediaCipherSuite::Aes256Gcm, &key, 1, MediaDirection::AndroidToMac),
+                    ReassemblerConfig::default(),
+                ),
+            )
+        };
+        let meta = |is_idr: bool, is_config: bool| OutboundFrameMeta {
+            stream_id: StreamId::Video,
+            codec: WireCodecId::Hevc,
+            capture_pts_us: 5_000_000,
+            is_idr,
+            is_config,
+            rotation: RotationQuadrant::Deg0,
+            mirror_horizontal: false,
+            clock_discontinuity: false,
+            enable_xor_fec: true,
+        };
+        let emitted = |r: &mut MediaReassembler, now: u64, pkts: &[crate::pacer::PacedDatagram]| {
+            let mut ids = Vec::new();
+            let mut plis = 0;
+            for p in pkts {
+                let step = r.ingest_packet(now, &p.bytes).unwrap();
+                ids.extend(step.frames.iter().map(|f| f.frame_id));
+                plis += step.actions.iter().filter(|a| matches!(a, RecoveryAction::SendPli { .. })).count();
+            }
+            (ids, plis)
+        };
+
+        // Case 1: P-frame 2 is lost entirely, then config frame 3 and P-frame 4 arrive.
+        let (mut pk, mut r) = new_pair();
+        let (_, f0) = pk.packetize_frame(meta(true, false), &[1; 500]).unwrap();
+        let (_, f1) = pk.packetize_frame(meta(false, false), &[2; 500]).unwrap();
+        let (_, _f2_lost) = pk.packetize_frame(meta(false, false), &[3; 500]).unwrap();
+        let (_, f3) = pk.packetize_frame(meta(false, true), &[4; 40]).unwrap();
+        let (_, f4) = pk.packetize_frame(meta(false, false), &[5; 500]).unwrap();
+        assert_eq!(emitted(&mut r, 0, &f0).0, vec![0]);
+        assert_eq!(emitted(&mut r, 16_000, &f1).0, vec![1]);
+        let (ids3, plis3) = emitted(&mut r, 48_000, &f3);
+        assert_eq!(ids3, vec![3], "parameter sets still reach the decoder");
+        assert_eq!(plis3, 1, "the gap must trigger a keyframe request");
+        assert!(emitted(&mut r, 64_000, &f4).0.is_empty(), "P-frame 4 references lost frame 2");
+
+        // Case 2: P-frame 1 is incomplete while config frame 2 and P-frame 3 are complete.
+        let (mut pk, mut r) = new_pair();
+        let (_, f0) = pk.packetize_frame(meta(true, false), &[1; 500]).unwrap();
+        let (_, f1) = pk.packetize_frame(meta(false, false), &[2; 5_000]).unwrap();
+        let (_, f2) = pk.packetize_frame(meta(false, true), &[3; 40]).unwrap();
+        let (_, f3) = pk.packetize_frame(meta(false, false), &[4; 500]).unwrap();
+        assert_eq!(emitted(&mut r, 0, &f0).0, vec![0]);
+        assert!(emitted(&mut r, 16_000, &f1[3..]).0.is_empty(), "frame 1 is missing 3 packets");
+        assert!(emitted(&mut r, 17_000, &f2).0.is_empty(), "config must not skip incomplete frame 1");
+        assert!(emitted(&mut r, 18_000, &f3).0.is_empty());
+        let mut after_expiry = Vec::new();
+        for now in (20_000..=60_000).step_by(4_000) {
+            after_expiry.extend(r.poll_timers(now).frames.into_iter().map(|f| f.frame_id));
+        }
+        assert!(!after_expiry.contains(&3), "P-frame 3 must wait for the next IDR, got {after_expiry:?}");
+        assert!(r.stats_plis_sent >= 1);
+    }
+
+    #[test]
     fn pure_rust_opus_48khz_inband_fec_and_posix_shm_ring_roundtrip() {
         let mut enc = LowLatencyOpusEncoder::new(1, 64_000).unwrap();
         let mut dec = LowLatencyOpusDecoder::new(1).unwrap();
