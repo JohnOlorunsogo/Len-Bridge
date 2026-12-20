@@ -20,6 +20,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
 import android.util.Range
+import android.view.OrientationEventListener
 import android.view.Surface
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
@@ -90,6 +91,19 @@ class CameraEncoderPipeline(private val context: Context) {
     private var streaming: Boolean = false
     private var streamingDesired: Boolean = false
     private var openRetryCount: Int = 0
+
+    // Read on the encoder thread for every frame; written by the orientation sensor callback.
+    @Volatile private var deviceOrientationDeg: Int = 0
+    @Volatile private var activeSensorOrientationDeg: Int = 90
+    @Volatile private var activeFrontFacing: Boolean = false
+
+    private val orientationListener =
+        object : OrientationEventListener(context) {
+            override fun onOrientationChanged(orientation: Int) {
+                deviceOrientationDeg =
+                    CaptureOrientation.snapDeviceOrientation(orientation, deviceOrientationDeg)
+            }
+        }
 
     /**
      * Attaches or updates the Flutter Impeller `TextureRegistry.SurfaceProducer`
@@ -276,6 +290,9 @@ class CameraEncoderPipeline(private val context: Context) {
         stop()
         streamingDesired = true
         openRetryCount = 0
+        if (orientationListener.canDetectOrientation()) {
+            orientationListener.enable()
+        }
         ensureThreadsStarted()
         if (!configureHardwareEncoder()) {
             Log.e(TAG, "Hardware MediaCodec initialization failed")
@@ -416,6 +433,7 @@ class CameraEncoderPipeline(private val context: Context) {
     }
 
     fun stop() {
+        orientationListener.disable()
         streamingDesired = false
         streaming = false
         openRetryCount = 0
@@ -510,7 +528,7 @@ class CameraEncoderPipeline(private val context: Context) {
 
         return try {
             val codec = MediaCodec.createEncoderByType(mime)
-            val sensorRotQuadrant = resolveSensorRotationQuadrant(activeCameraId)
+            cacheSensorGeometry(activeCameraId)
             codec.setCallback(
                 object : MediaCodec.Callback() {
                     override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {}
@@ -532,7 +550,7 @@ class CameraEncoderPipeline(private val context: Context) {
                                         info.presentationTimeUs * 1000L,
                                         info.flags,
                                         usingHevc,
-                                        sensorRotQuadrant,
+                                        currentRotationQuadrant(),
                                         false,
                                     )
                                 }
@@ -565,7 +583,7 @@ class CameraEncoderPipeline(private val context: Context) {
                                     0L,
                                     MediaCodec.BUFFER_FLAG_CODEC_CONFIG,
                                     usingHevc,
-                                    sensorRotQuadrant,
+                                    currentRotationQuadrant(),
                                     false,
                                 )
                             }
@@ -738,17 +756,25 @@ class CameraEncoderPipeline(private val context: Context) {
         return ids.firstOrNull() ?: "0"
     }
 
-    private fun resolveSensorRotationQuadrant(cameraId: String): Int {
-        return try {
-            val deg = cameraManager.getCameraCharacteristics(cameraId)
-                .get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
-            // Landscape lid-mount default aligns 90-deg portrait sensor horizontally;
-            // normalize any residual 90-deg quadrant into 0..3.
-            ((deg / 90) % 4 + 4) % 4
+    private fun cacheSensorGeometry(cameraId: String) {
+        try {
+            val chars = cameraManager.getCameraCharacteristics(cameraId)
+            activeSensorOrientationDeg = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+            activeFrontFacing =
+                chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
         } catch (_: Exception) {
-            0
+            activeSensorOrientationDeg = 90
+            activeFrontFacing = false
         }
     }
+
+    /** Clockwise quadrant for the frame being encoded now, from sensor mount + phone pose. */
+    private fun currentRotationQuadrant(): Int =
+        CaptureOrientation.rotationQuadrant(
+            activeSensorOrientationDeg,
+            deviceOrientationDeg,
+            activeFrontFacing,
+        )
 
     private fun compute35mmEquivalentFocalMm(chars: CameraCharacteristics): Double {
         val focal =
