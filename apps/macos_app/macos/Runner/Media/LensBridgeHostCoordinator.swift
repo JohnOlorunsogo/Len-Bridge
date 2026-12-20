@@ -68,6 +68,9 @@ final class LensBridgeHostCoordinator: NSObject, OSSystemExtensionRequestDelegat
     vtDecoder.start()
     self.decoder = vtDecoder
 
+    cmioConnector.onConsumerFormatChanged = { [weak self] width, height in
+      self?.frameProcessor.setOutputDimensions(width: width, height: height)
+    }
     cmioConnector.start()
     refreshExtensionPresenceStatus()
 

@@ -40,6 +40,9 @@ final class FrameProcessorPipeline {
 
   private let stateLock = NSLock()
   private var effects = MacContinuityEffectsState()
+  /// Resolution of the format the consuming app selected on the virtual camera's source stream.
+  private var outputWidth = 1920
+  private var outputHeight = 1080
 
   /// Serializes `processFrame`. It is called from the VideoToolbox output callback and from the
   /// diagnostic test-pattern timer on a global queue; the tracking state, cached Vision mask,
@@ -61,11 +64,19 @@ final class FrameProcessorPipeline {
     return req
   }()
 
+  /// A pixel-buffer pool plus the geometry it was created for, so a size change rebuilds it.
+  private struct SizedPool {
+    let pool: CVPixelBufferPool
+    let width: Int
+    let height: Int
+    let pixelFormat: OSType
+  }
+
   // Reusable IOSurface output pools (NV12 & BGRA for zero-alloc 60fps MetalFX / VT Super-Res)
-  private var pool1080p: CVPixelBufferPool?
-  private var pool4k: CVPixelBufferPool?
-  private var poolBgra1080p: CVPixelBufferPool?
-  private var poolBgra4k: CVPixelBufferPool?
+  private var poolNv12Output: SizedPool?
+  private var poolNv12Intermediate: SizedPool?
+  private var poolBgraScalerIn: SizedPool?
+  private var poolBgraScalerOut: SizedPool?
   private var spatialScaler4k: MTLFXSpatialScaler?
   private var scalerInputWidth: Int = 0
   private var scalerInputHeight: Int = 0
@@ -78,7 +89,7 @@ final class FrameProcessorPipeline {
   private var vtSuperResBox: AnyObject?
   private var vtSuperResWidth: Int = 0
   private var vtSuperResHeight: Int = 0
-  private var vtSuperResOutPool: CVPixelBufferPool?
+  private var vtSuperResOutPool: SizedPool?
   private var vtSuperResWarming: Bool = false
 
   init() {
@@ -113,6 +124,22 @@ final class FrameProcessorPipeline {
     return effects
   }
 
+  /// Sets the output resolution to the format the consuming app (Zoom, Meet, FaceTime...)
+  /// selected, e.g. `1280x720`. Frames of any other size are scaled to it.
+  func setOutputDimensions(width: Int, height: Int) {
+    guard width >= 160, height >= 90 else { return }
+    stateLock.lock()
+    outputWidth = width
+    outputHeight = height
+    stateLock.unlock()
+  }
+
+  private func currentOutputDimensions() -> (Int, Int) {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return (outputWidth, outputHeight)
+  }
+
   /// Processes an `IOSurface`-backed `CVPixelBuffer`. When zero effects and zero rotation are
   /// active, returns `inputBuffer` directly (true zero-overhead fast path!).
   func processFrame(
@@ -121,8 +148,11 @@ final class FrameProcessorPipeline {
     wireMirror: Bool
   ) -> CVPixelBuffer {
     let fx = currentEffects()
+    let (outW, outH) = currentOutputDimensions()
     let shouldMirror = fx.mirrorHorizontal || wireMirror
-    if !fx.hasAnyActiveEffect && rotationQuadrant == 0 && !shouldMirror {
+    let matchesOutputSize =
+      CVPixelBufferGetWidth(inputBuffer) == outW && CVPixelBufferGetHeight(inputBuffer) == outH
+    if !fx.hasAnyActiveEffect && rotationQuadrant == 0 && !shouldMirror && matchesOutputSize {
       return inputBuffer
     }
 
@@ -231,18 +261,17 @@ final class FrameProcessorPipeline {
       }
     }
 
-    // 5. Render into target IOSurface CVPixelBuffer (with optional MetalFX 4K spatial upscaling).
-    let targetWidth = fx.superResolution4k ? 3840 : 1920
-    let targetHeight = fx.superResolution4k ? 2160 : 1080
-
-    if fx.superResolution4k,
-       let intermediate1080 = renderCoreImage(image, width: 1920, height: 1080),
-       let upscaled4k = upscaleWithMetalFX(intermediate1080, outWidth: 3840, outHeight: 2160)
+    // 5. Render at the consumer's resolution. For large outputs (e.g. 4K) with super-resolution
+    // on, render at half size and let MetalFX upscale instead of letting CoreImage stretch.
+    if fx.superResolution4k && outW >= 2560,
+       let intermediate = renderCoreImage(
+         image, width: outW / 2, height: outH / 2, slot: &poolNv12Intermediate),
+       let upscaled = upscaleWithMetalFX(intermediate, outWidth: outW, outHeight: outH)
     {
-      return upscaled4k
+      return upscaled
     }
 
-    return renderCoreImage(image, width: targetWidth, height: targetHeight) ?? inputBuffer
+    return renderCoreImage(image, width: outW, height: outH, slot: &poolNv12Output) ?? inputBuffer
   }
 
   private func applyDeskViewWarp(_ input: CIImage, tiltDeg: Double) -> CIImage {
@@ -310,10 +339,13 @@ final class FrameProcessorPipeline {
     }
   }
 
-  private func renderCoreImage(_ image: CIImage, width: Int, height: Int) -> CVPixelBuffer? {
-    let pool = (width >= 3840) ? ensurePool(&pool4k, width: width, height: height)
-                               : ensurePool(&pool1080p, width: width, height: height)
-    guard let pool else { return nil }
+  private func renderCoreImage(
+    _ image: CIImage,
+    width: Int,
+    height: Int,
+    slot: inout SizedPool?
+  ) -> CVPixelBuffer? {
+    guard let pool = ensurePool(&slot, width: width, height: height) else { return nil }
     var outBuffer: CVPixelBuffer?
     guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &outBuffer) == kCVReturnSuccess,
           let outBuffer
@@ -390,13 +422,13 @@ final class FrameProcessorPipeline {
 
     guard
       let inPool = ensurePool(
-        &poolBgra1080p,
+        &poolBgraScalerIn,
         width: inW,
         height: inH,
         pixelFormat: kCVPixelFormatType_32BGRA
       ),
       let outPool = ensurePool(
-        &poolBgra4k,
+        &poolBgraScalerOut,
         width: outWidth,
         height: outHeight,
         pixelFormat: kCVPixelFormatType_32BGRA
@@ -435,7 +467,8 @@ final class FrameProcessorPipeline {
     cmdBuf.commit()
     cmdBuf.waitUntilCompleted()
 
-    return renderCoreImage(CIImage(cvPixelBuffer: outBgra), width: outWidth, height: outHeight)
+    return renderCoreImage(
+      CIImage(cvPixelBuffer: outBgra), width: outWidth, height: outHeight, slot: &poolNv12Output)
   }
 
   /// Tier-1 macOS 26+ `VTLowLatencySuperResolutionScalerConfiguration` (`540p/720p -> 1080p/1440p`)
@@ -490,7 +523,7 @@ final class FrameProcessorPipeline {
           try proc.startSession(configuration: cfg)
           let outW = Int(round(Float(inW) * chosenScale))
           let outH = Int(round(Float(inH) * chosenScale))
-          var pool: CVPixelBufferPool?
+          var pool: SizedPool?
           _ = self.ensurePool(&pool, width: outW, height: outH)
           self.stateLock.lock()
           self.vtSuperResBox = proc
@@ -508,7 +541,7 @@ final class FrameProcessorPipeline {
       return nil
     }
 
-    guard let processor = readyProcessor, let outPool = readyOutPool else {
+    guard let processor = readyProcessor, let outPool = readyOutPool?.pool else {
       return nil
     }
     var dstBuffer: CVPixelBuffer?
@@ -537,13 +570,15 @@ final class FrameProcessorPipeline {
   }
 
   private func ensurePool(
-    _ slot: inout CVPixelBufferPool?,
+    _ slot: inout SizedPool?,
     width: Int,
     height: Int,
     pixelFormat: OSType = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
   ) -> CVPixelBufferPool? {
-    if let existing = slot {
-      return existing
+    if let existing = slot, existing.width == width, existing.height == height,
+      existing.pixelFormat == pixelFormat
+    {
+      return existing.pool
     }
     let poolAttrs: [CFString: Any] = [
       kCVPixelBufferPoolMinimumBufferCountKey: 4
@@ -562,7 +597,9 @@ final class FrameProcessorPipeline {
       bufferAttrs as CFDictionary,
       &created
     )
-    slot = created
+    slot = created.map {
+      SizedPool(pool: $0, width: width, height: height, pixelFormat: pixelFormat)
+    }
     return created
   }
 }

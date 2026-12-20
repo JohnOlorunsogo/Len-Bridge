@@ -40,4 +40,34 @@ class RunnerTests: XCTestCase {
     let scaled = FrameProcessorPipeline.aspectPreservingFit(solid(1280, 720), into: bounds1080p)
     XCTAssertEqual(scaled.extent, bounds1080p)
   }
+
+  private func nv12Buffer(_ width: Int, _ height: Int) -> CVPixelBuffer {
+    var buf: CVPixelBuffer?
+    let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
+    CVPixelBufferCreate(
+      kCFAllocatorDefault, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+      attrs as CFDictionary, &buf)
+    return buf!
+  }
+
+  private func size(_ b: CVPixelBuffer) -> [Int] {
+    [CVPixelBufferGetWidth(b), CVPixelBufferGetHeight(b)]
+  }
+
+  func testOutputFollowsConsumerFormatAndPoolsRebuildOnChange() {
+    let pipeline = FrameProcessorPipeline()
+    let input = nv12Buffer(1920, 1080)
+
+    // Default 1080p consumer, no effects, no rotation: zero-copy passthrough.
+    XCTAssertTrue(pipeline.processFrame(input, rotationQuadrant: 0, wireMirror: false) === input)
+
+    // Zoom picks 1280x720: frames are scaled down, rotated or not.
+    pipeline.setOutputDimensions(width: 1280, height: 720)
+    XCTAssertEqual(size(pipeline.processFrame(input, rotationQuadrant: 0, wireMirror: false)), [1280, 720])
+    XCTAssertEqual(size(pipeline.processFrame(input, rotationQuadrant: 1, wireMirror: false)), [1280, 720])
+
+    // Back to 1080p: the cached 720p pool must not be reused.
+    pipeline.setOutputDimensions(width: 1920, height: 1080)
+    XCTAssertEqual(size(pipeline.processFrame(input, rotationQuadrant: 1, wireMirror: false)), [1920, 1080])
+  }
 }

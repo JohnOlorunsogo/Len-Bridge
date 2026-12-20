@@ -30,6 +30,10 @@ final class CMIOSinkConnector {
   private var sinkQueue: CMSimpleQueue?
   private var sinkStarted = false
 
+  /// Called on the connector's queue with the resolution the consuming app selected on the
+  /// virtual camera (from `4cc_fmti_glob_0000`), so frames can be rendered at that size.
+  var onConsumerFormatChanged: ((Int, Int) -> Void)?
+
   init() {
     if let dev = MTLCreateSystemDefaultDevice() {
       self.ciContext = CIContext(
@@ -433,6 +437,7 @@ final class CMIOSinkConnector {
     }
 
     lensbridge_notify_dal_demand(clients, width, height, fps)
+    onConsumerFormatChanged?(Int(width), Int(height))
   }
 
   private func copyStringProperty(
