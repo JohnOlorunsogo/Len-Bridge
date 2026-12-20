@@ -185,6 +185,9 @@ impl MediaPacketizer {
             chunks.len() + if emit_fec { chunks.len().div_ceil(FEC_BLOCK_MAX_DATA_PKTS) } else { 0 };
         let mut out = Vec::with_capacity(est_total_datagrams);
 
+        // Micro-NACKs only ever reference video packet sequences. Audio uses an independent
+        // sequence space, so caching it would overwrite video retransmit slots.
+        let cache_for_nack = meta.stream_id == StreamId::Video;
         let should_pace = meta.is_idr && est_total_datagrams > 8 && self.idr_burst_spread_us > 0;
 
         let mut block_idx = 0usize;
@@ -206,7 +209,7 @@ impl MediaPacketizer {
 
             for (offset, &chunk) in block_slice.iter().enumerate() {
                 let pkt_idx = (block_idx + offset) as u16;
-                let (roc, packet_seq) = self.sealer.next_seq();
+                let (roc, packet_seq) = self.sealer.next_seq(meta.stream_id as u8);
 
                 if !xor_buf.is_empty() {
                     xor_len ^= chunk.len() as u16;
@@ -237,7 +240,9 @@ impl MediaPacketizer {
 
                 let wire = seal_datagram(&self.sealer, roc, &header, chunk)?;
                 debug_assert!(wire.len() <= MAX_MEDIA_DATAGRAM_BYTES);
-                self.retransmit_cache.insert(packet_seq, &wire);
+                if cache_for_nack {
+                    self.retransmit_cache.insert(packet_seq, &wire);
+                }
 
                 let send_offset_us = compute_pace_offset_us(
                     should_pace,
@@ -254,7 +259,7 @@ impl MediaPacketizer {
             }
 
             if !xor_buf.is_empty() {
-                let (roc, packet_seq) = self.sealer.next_seq();
+                let (roc, packet_seq) = self.sealer.next_seq(meta.stream_id as u8);
                 let mut parity_plain = Vec::with_capacity(FEC_PARITY_META_BYTES + xor_buf.len());
                 parity_plain.extend_from_slice(&(block_idx as u16).to_be_bytes());
                 parity_plain.push(block_slice.len() as u8);
@@ -284,7 +289,9 @@ impl MediaPacketizer {
 
                 let wire = seal_datagram(&self.sealer, roc, &parity_header, &parity_plain)?;
                 debug_assert!(wire.len() <= MAX_MEDIA_DATAGRAM_BYTES);
-                self.retransmit_cache.insert(packet_seq, &wire);
+                if cache_for_nack {
+                    self.retransmit_cache.insert(packet_seq, &wire);
+                }
 
                 let send_offset_us = compute_pace_offset_us(
                     should_pace,

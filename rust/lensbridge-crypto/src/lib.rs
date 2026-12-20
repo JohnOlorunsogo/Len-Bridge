@@ -6,7 +6,7 @@ pub mod handshake;
 pub mod identity;
 
 pub use aead::{
-    AEAD_TAG_LEN, MediaCipherSuite, MediaDirection, ReplayWindow64, RocEstimator,
+    AEAD_TAG_LEN, MediaCipherSuite, MediaDirection, REPLAY_WINDOW_PACKETS, ReplayWindow, RocEstimator,
     StatelessMediaOpener, StatelessMediaSealer, build_explicit_nonce,
 };
 pub use handshake::{
@@ -212,11 +212,11 @@ mod tests {
                 StatelessMediaOpener::new(suite, &key, 1, MediaDirection::AndroidToMac);
 
             // Start 3 packets before u32::MAX to test packet_seq rollover (ROC 0 -> 1) AND drops!
-            sealer.set_next_extended_seq((u32::MAX as u64) - 2);
+            sealer.set_next_extended_seq(0, (u32::MAX as u64) - 2);
 
             let mut packets = Vec::new();
             for i in 0..8u8 {
-                let (roc, seq) = sealer.next_seq();
+                let (roc, seq) = sealer.next_seq(0);
                 let aad = [i; 24];
                 let mut payload = vec![i ^ 0xAA; 120];
                 let tag = sealer.seal_in_place(0, roc, seq, &aad, &mut payload).unwrap();
@@ -260,5 +260,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn replay_window_accepts_late_retransmit_across_whole_keyframe_and_rejects_beyond_window() {
+        let mut w = ReplayWindow::new();
+        // Packets 0..=200 arrive except 2 and 3 (lost in the first FEC block of an IDR).
+        for seq in 0..=200u64 {
+            if seq == 2 || seq == 3 {
+                continue;
+            }
+            w.check(seq).unwrap();
+            w.commit(seq);
+        }
+        // Micro-NACK retransmits arrive ~198 packets later: must be accepted, then marked seen.
+        for seq in [2u64, 3] {
+            assert_eq!(w.check(seq), Ok(()));
+            w.commit(seq);
+            assert_eq!(w.check(seq), Err(CryptoError::ReplayDetected));
+        }
+        // Every received packet stays marked after shifts across 64-bit word boundaries.
+        for seq in [0u64, 1, 63, 64, 65, 127, 128, 199, 200] {
+            assert_eq!(w.check(seq), Err(CryptoError::ReplayDetected), "seq {seq}");
+        }
+
+        // Jump far ahead: the window floor is exactly REPLAY_WINDOW_PACKETS behind the head.
+        let head = 5_000u64;
+        w.commit(head);
+        assert_eq!(w.check(head - (REPLAY_WINDOW_PACKETS - 1)), Ok(()));
+        assert_eq!(w.check(head - REPLAY_WINDOW_PACKETS), Err(CryptoError::PacketTooOld));
+        assert_eq!(w.check(head), Err(CryptoError::ReplayDetected));
+        // Old bits were cleared by the large jump, not carried over.
+        assert_eq!(w.check(4_500), Ok(()));
+    }
+
+    #[test]
+    fn sealer_keeps_independent_sequence_spaces_per_stream() {
+        let key = [0x11u8; 32];
+        let mut sealer = StatelessMediaSealer::new(
+            MediaCipherSuite::Aes256Gcm,
+            &key,
+            1,
+            MediaDirection::AndroidToMac,
+        );
+        assert_eq!(sealer.next_seq(0), (0, 0));
+        assert_eq!(sealer.next_seq(1), (0, 0));
+        assert_eq!(sealer.next_seq(1), (0, 1));
+        assert_eq!(sealer.next_seq(0), (0, 1));
     }
 }

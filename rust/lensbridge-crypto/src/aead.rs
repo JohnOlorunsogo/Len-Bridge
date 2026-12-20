@@ -1,5 +1,5 @@
 //! Stateless explicit-nonce AEAD (`AES-256-GCM` & `ChaCha20-Poly1305`), SRTP-style 32-bit
-//! rollover counter (`ROC`), and 64-packet sliding anti-replay window.
+//! rollover counter (`ROC`), and 1024-packet sliding anti-replay window.
 
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce as AesNonce, Tag as AesTag};
@@ -117,41 +117,82 @@ impl RocEstimator {
     }
 }
 
-/// 64-packet sliding bitmap anti-replay window (RFC 6479 style).
+/// Number of packets tracked by [`ReplayWindow`].
+///
+/// A 1080p60/4K60 hardware IDR keyframe spans 75–165 UDP datagrams (plus FEC parity). A
+/// Micro-NACK retransmit keeps its original `packet_seq` and typically arrives after the rest of
+/// the keyframe, so the window must cover several whole keyframes or genuine retransmits are
+/// rejected as `PacketTooOld` and the receiver stalls waiting for an IDR forever.
+pub const REPLAY_WINDOW_PACKETS: u64 = 1024;
+
+const REPLAY_WINDOW_WORDS: usize = (REPLAY_WINDOW_PACKETS / 64) as usize;
+
+/// 1024-packet sliding bitmap anti-replay window (RFC 6479 style).
+///
+/// Bit `d` of the bitmap records whether `highest_seq - d` has been received.
 ///
 /// Window state is checked before AEAD decryption and committed strictly AFTER AEAD tag
 /// authentication succeeds so forged packets cannot advance the window.
 #[derive(Debug, Clone, Default)]
-pub struct ReplayWindow64 {
+pub struct ReplayWindow {
     initialized: bool,
     highest_seq: u64,
-    bitmap: u64,
+    bitmap: [u64; REPLAY_WINDOW_WORDS],
 }
 
-impl ReplayWindow64 {
-    /// Creates an empty 64-packet anti-replay window.
+impl ReplayWindow {
+    /// Creates an empty anti-replay window.
     pub const fn new() -> Self {
         Self {
             initialized: false,
             highest_seq: 0,
-            bitmap: 0,
+            bitmap: [0; REPLAY_WINDOW_WORDS],
+        }
+    }
+
+    #[inline]
+    fn bit(&self, diff: u64) -> bool {
+        let word = (diff / 64) as usize;
+        (self.bitmap[word] >> (diff % 64)) & 1 == 1
+    }
+
+    #[inline]
+    fn set_bit(&mut self, diff: u64) {
+        let word = (diff / 64) as usize;
+        self.bitmap[word] |= 1u64 << (diff % 64);
+    }
+
+    /// Moves every recorded bit `shift` positions further from `highest_seq`.
+    fn shift_older(&mut self, shift: u64) {
+        if shift >= REPLAY_WINDOW_PACKETS {
+            self.bitmap = [0; REPLAY_WINDOW_WORDS];
+            return;
+        }
+        let word_shift = (shift / 64) as usize;
+        let bit_shift = (shift % 64) as u32;
+        for i in (0..REPLAY_WINDOW_WORDS).rev() {
+            let mut val = 0u64;
+            if i >= word_shift {
+                let src = i - word_shift;
+                val = self.bitmap[src] << bit_shift;
+                if bit_shift > 0 && src >= 1 {
+                    val |= self.bitmap[src - 1] >> (64 - bit_shift);
+                }
+            }
+            self.bitmap[i] = val;
         }
     }
 
     /// Returns `Ok(())` if `ext_seq` is newer than the window floor and not yet seen.
     pub fn check(&self, ext_seq: u64) -> Result<(), CryptoError> {
-        if !self.initialized {
-            return Ok(());
-        }
-        if ext_seq > self.highest_seq {
+        if !self.initialized || ext_seq > self.highest_seq {
             return Ok(());
         }
         let diff = self.highest_seq - ext_seq;
-        if diff >= 64 {
+        if diff >= REPLAY_WINDOW_PACKETS {
             return Err(CryptoError::PacketTooOld);
         }
-        let mask = 1u64 << diff;
-        if (self.bitmap & mask) != 0 {
+        if self.bit(diff) {
             return Err(CryptoError::ReplayDetected);
         }
         Ok(())
@@ -162,21 +203,18 @@ impl ReplayWindow64 {
         if !self.initialized {
             self.initialized = true;
             self.highest_seq = ext_seq;
-            self.bitmap = 1;
+            self.bitmap = [0; REPLAY_WINDOW_WORDS];
+            self.set_bit(0);
             return;
         }
         if ext_seq > self.highest_seq {
-            let shift = ext_seq - self.highest_seq;
-            if shift >= 64 {
-                self.bitmap = 1;
-            } else {
-                self.bitmap = (self.bitmap << shift) | 1;
-            }
+            self.shift_older(ext_seq - self.highest_seq);
             self.highest_seq = ext_seq;
+            self.set_bit(0);
         } else {
             let diff = self.highest_seq - ext_seq;
-            if diff < 64 {
-                self.bitmap |= 1u64 << diff;
+            if diff < REPLAY_WINDOW_PACKETS {
+                self.set_bit(diff);
             }
         }
     }
@@ -193,7 +231,9 @@ pub struct StatelessMediaSealer {
     backend: CipherBackend,
     epoch: u16,
     direction: MediaDirection,
-    next_ext_seq: u64,
+    /// Independent extended sequence space per `stream_id` (video and audio never share one), so
+    /// interleaved audio never inflates the video sequence gap seen by the receiver's replay window.
+    next_ext_seq: [u64; 8],
 }
 
 impl StatelessMediaSealer {
@@ -217,19 +257,23 @@ impl StatelessMediaSealer {
             backend,
             epoch,
             direction,
-            next_ext_seq: 0,
+            next_ext_seq: [0; 8],
         }
     }
 
-    /// Overrides the next 64-bit extended packet sequence (primarily for rollover unit testing).
-    pub fn set_next_extended_seq(&mut self, ext_seq: u64) {
-        self.next_ext_seq = ext_seq;
+    /// Overrides the next 64-bit extended packet sequence of `stream_id` (primarily for rollover
+    /// unit testing).
+    pub fn set_next_extended_seq(&mut self, stream_id: u8, ext_seq: u64) {
+        self.next_ext_seq[(stream_id & 0x07) as usize] = ext_seq;
     }
 
-    /// Allocates the next `(roc, packet_seq)` pair monotonically.
-    pub fn next_seq(&mut self) -> (u32, u32) {
-        let ext = self.next_ext_seq;
-        self.next_ext_seq = self.next_ext_seq.wrapping_add(1);
+    /// Allocates the next `(roc, packet_seq)` pair of `stream_id` monotonically.
+    ///
+    /// The nonce embeds `stream_id`, so independent per-stream counters never reuse a nonce.
+    pub fn next_seq(&mut self, stream_id: u8) -> (u32, u32) {
+        let slot = &mut self.next_ext_seq[(stream_id & 0x07) as usize];
+        let ext = *slot;
+        *slot = slot.wrapping_add(1);
         let roc = (ext >> 32) as u32;
         let seq = (ext & 0xFFFF_FFFF) as u32;
         (roc, seq)
@@ -275,7 +319,7 @@ impl StatelessMediaSealer {
     }
 }
 
-/// Stateless explicit-nonce AEAD opener with per-stream SRTP ROC estimation and 64-packet
+/// Stateless explicit-nonce AEAD opener with per-stream SRTP ROC estimation and 1024-packet
 /// anti-replay protection. Tolerates arbitrary packet loss and reordering on Wi-Fi UDP.
 pub struct StatelessMediaOpener {
     suite: MediaCipherSuite,
@@ -283,7 +327,7 @@ pub struct StatelessMediaOpener {
     epoch: u16,
     direction: MediaDirection,
     roc_by_stream: [RocEstimator; 8],
-    replay_by_stream: [ReplayWindow64; 8],
+    replay_by_stream: [ReplayWindow; 8],
 }
 
 impl StatelessMediaOpener {
@@ -308,7 +352,7 @@ impl StatelessMediaOpener {
             epoch,
             direction,
             roc_by_stream: std::array::from_fn(|_| RocEstimator::new()),
-            replay_by_stream: std::array::from_fn(|_| ReplayWindow64::new()),
+            replay_by_stream: std::array::from_fn(|_| ReplayWindow::new()),
         }
     }
 
@@ -326,7 +370,7 @@ impl StatelessMediaOpener {
     /// `ciphertext` in-place, and commits the ROC + anti-replay window ONLY on valid authentication.
     ///
     /// Note: NACK-retransmitted packets keep their original `packet_seq`, so if the original
-    /// packet was genuinely lost it is NOT in `ReplayWindow64` and opens cleanly; if both the
+    /// packet was genuinely lost it is NOT in the `ReplayWindow` and opens cleanly; if both the
     /// delayed original and the NACK retransmit arrive, the second copy is cleanly rejected as
     /// `ReplayDetected`!
     pub fn open_in_place(

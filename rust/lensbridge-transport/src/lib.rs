@@ -308,6 +308,74 @@ mod tests {
     }
 
     #[test]
+    fn late_micro_nack_retransmit_completes_large_hardware_idr_with_interleaved_audio() {
+        let key = [0x5Au8; 32];
+        let tag = 0x4C43;
+        let sealer =
+            StatelessMediaSealer::new(MediaCipherSuite::Aes256Gcm, &key, 1, MediaDirection::AndroidToMac);
+        let opener =
+            StatelessMediaOpener::new(MediaCipherSuite::Aes256Gcm, &key, 1, MediaDirection::AndroidToMac);
+        let mut packetizer = MediaPacketizer::new(tag, sealer);
+        let mut reassembler = MediaReassembler::new(tag, opener, ReassemblerConfig::default());
+
+        let meta = |stream_id, is_idr| OutboundFrameMeta {
+            stream_id,
+            codec: WireCodecId::Hevc,
+            capture_pts_us: 2_000_000,
+            is_idr,
+            is_config: false,
+            rotation: RotationQuadrant::Deg0,
+            mirror_horizontal: false,
+            clock_discontinuity: false,
+            enable_xor_fec: true,
+        };
+
+        // A real 1080p60 hardware IDR: 180 KB -> ~157 data packets + parity.
+        let idr_payload: Vec<u8> = (0..180_000).map(|i| (i % 241) as u8).collect();
+        let (_, idr_pkts) = packetizer.packetize_frame(meta(StreamId::Video, true), &idr_payload).unwrap();
+        assert!(idr_pkts.len() > 150, "keyframe must span >150 datagrams, got {}", idr_pkts.len());
+
+        // Audio packetized after the keyframe must not evict video retransmit slots.
+        let (_, audio_pkts) = packetizer.packetize_frame(meta(StreamId::Audio, false), &[0xA5; 120]).unwrap();
+
+        // Lose two data packets in the first FEC block (XOR FEC cannot recover two).
+        let lost: Vec<u32> = idr_pkts[1..=2].iter().map(|p| p.packet_seq).collect();
+        let mut frames = Vec::new();
+        for (i, p) in idr_pkts.iter().enumerate() {
+            if i == 1 || i == 2 {
+                continue;
+            }
+            frames.extend(reassembler.ingest_packet(1_000, &p.bytes).unwrap().frames);
+        }
+        for p in &audio_pkts {
+            reassembler.ingest_packet(1_000, &p.bytes).unwrap();
+        }
+        assert!(frames.is_empty(), "keyframe cannot complete with two packets lost");
+
+        // After the reorder window the receiver asks for exactly the lost packets.
+        let step = reassembler.poll_timers(1_000 + ReassemblerConfig::default().reorder_window_us);
+        let nacked = step
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                RecoveryAction::SendMicroNack { missing_packet_seqs, .. } => Some(missing_packet_seqs.clone()),
+                _ => None,
+            })
+            .expect("Micro-NACK expected");
+        assert_eq!(nacked, lost);
+
+        // Retransmits arrive ~160 packets behind the replay-window head and must still open.
+        let retransmits = packetizer.lookup_retransmits(&nacked);
+        assert_eq!(retransmits.len(), 2);
+        for r in &retransmits {
+            frames.extend(reassembler.ingest_packet(6_000, r).expect("late retransmit must open").frames);
+        }
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].is_idr);
+        assert_eq!(frames[0].payload, idr_payload);
+    }
+
+    #[test]
     fn mid_stream_config_frame_preserves_subsequent_pframe_continuity() {
         let key = [0x55u8; 32];
         let tag = 0x4C42;
