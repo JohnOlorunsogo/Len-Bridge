@@ -1,9 +1,12 @@
 //! Deterministic Phase 1 end-to-end loopback benchmark:
 //! - `Noise_XXpsk3` QR pairing -> HKDF directional AES-256-GCM stateless AEAD
-//! - 600 frames (`10 s @ 60 fps`) of synthetic `1080p60` HEVC Annex-B (`64 KB` IDR + `14 KB` P-frames)
+//! - 600 frames (`10 s @ 60 fps`) of synthetic `1080p60` HEVC Annex-B sized like real hardware
+//!   encoder output (`180 KB` IDR spanning ~160 datagrams + `24 KB` P-frames, ~11.5 Mbps)
 //!   + 500 frames (`10 s @ 20 ms`) of 48 kHz Pure-Rust Opus audio
 //! - Impaired Wi-Fi channel with **5% burst packet loss**, **up to 4 ms packet reordering**,
-//!   **+50 ppm crystal drift**, and **1-RTT (`6 ms`) Micro-NACK + rate-limited PLI loop**
+//!   **+50 ppm crystal drift**, and a Micro-NACK loop whose retransmits take a loaded-Wi-Fi
+//!   **6–20 ms round trip**, with reassembler timers polled every 4 ms like the UDP thread
+//! - Uses `ReassemblerConfig::default()` so the benchmark tracks the shipping configuration
 //! - Asserts `< 1.0 ms` (`< 1000 us`) Kalman clock-sync jitter residual and `0` broken P-frames!
 
 use std::collections::BTreeMap;
@@ -41,7 +44,8 @@ impl XorShift64 {
 
 fn build_synthetic_hevc_annex_b(frame_idx: usize, force_idr: bool) -> Vec<u8> {
     let is_idr = force_idr || (frame_idx % 120 == 0);
-    let payload_size = if is_idr { 62_000 } else { 13_500 };
+    // Real 1080p60 hardware encoders emit 85–180 KB IDRs; at 10–14 Mbps P-frames are ~21–29 KB.
+    let payload_size = if is_idr { 180_000 } else { 24_000 };
     let mut out = Vec::with_capacity(payload_size + 64);
 
     if frame_idx == 0 || is_idr {
@@ -100,11 +104,7 @@ fn main() {
     let mut reassembler = MediaReassembler::new(
         mac_hs.media_keys.session_tag,
         opener,
-        ReassemblerConfig {
-            reorder_window_us: 4_000,
-            max_frame_hold_us: 16_000,
-            min_pli_interval_us: 120_000,
-        },
+        ReassemblerConfig::default(),
     );
     let mut clock_sync = KalmanClockSynchronizer::new(4_000_000);
     let mut opus_enc = LowLatencyOpusEncoder::new(1, 64_000).unwrap();
@@ -246,10 +246,11 @@ fn main() {
                             missing_packet_seqs,
                             ..
                         } => {
-                            // 1-RTT (6 ms) NACK round-trip retransmission!
+                            // Loaded Wi-Fi NACK round trip: 6–20 ms.
+                            let rtt_us = 6_000 + rng.next_u64() % 14_001;
                             for rtx in packetizer.lookup_retransmits(&missing_packet_seqs) {
                                 seq_tie += 1;
-                                wire_queue.insert((arrival_us + 6_000, seq_tie), (true, rtx, 0));
+                                wire_queue.insert((arrival_us + rtt_us, seq_tie), (true, rtx, 0));
                             }
                         }
                         RecoveryAction::SendPli { .. } => {
@@ -302,8 +303,9 @@ fn main() {
             }
         }
 
-        // Also tick reassembler timers every 2 ms across the frame interval so NACKs fire promptly!
-        for sub_tick in [4_500u64, 9_000, 14_000] {
+        // Tick reassembler timers every 4 ms across the frame interval, like the UDP receive
+        // thread's read timeout.
+        for sub_tick in [4_000u64, 8_000, 12_000, 16_000] {
             let t_us = mac_emit_us + sub_tick;
             let t_step = reassembler.poll_timers(t_us);
             for action in t_step.actions {
@@ -312,9 +314,10 @@ fn main() {
                         missing_packet_seqs,
                         ..
                     } => {
+                        let rtt_us = 6_000 + rng.next_u64() % 14_001;
                         for rtx in packetizer.lookup_retransmits(&missing_packet_seqs) {
                             seq_tie += 1;
-                            wire_queue.insert((t_us + 6_000, seq_tie), (true, rtx, 0));
+                            wire_queue.insert((t_us + rtt_us, seq_tie), (true, rtx, 0));
                         }
                     }
                     RecoveryAction::SendPli { .. } => {
