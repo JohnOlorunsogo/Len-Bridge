@@ -161,7 +161,9 @@ final class FrameProcessorPipeline {
     // 3. Center Stage 15 Hz Vision face tracking + smooth spring framing.
     if fx.centerStage {
       if frameCounter % 4 == 1 {
-        updateFaceTrackingTarget(on: inputBuffer)
+        // Detect on the oriented (and desk-warped) image so the normalized face boxes share
+        // the coordinate space of the crop below.
+        updateFaceTrackingTarget(on: image)
       }
       stepSpringCrop()
       let e = image.extent
@@ -184,7 +186,9 @@ final class FrameProcessorPipeline {
     // 4. Portrait Bokeh & Studio Light via Apple Neural Engine person segmentation.
     if fx.portraitBokeh || fx.studioLight {
       if frameCounter % 2 == 1 || latestPersonMaskImage == nil {
-        updatePersonSegmentationMask(on: inputBuffer)
+        // Segment the image as it will be composited (rotated, mirrored, warped, cropped);
+        // a mask from the raw decoder buffer would be misaligned whenever any of those apply.
+        updatePersonSegmentationMask(on: image)
       }
       if let rawMask = latestPersonMaskImage {
         let e = image.extent
@@ -263,9 +267,9 @@ final class FrameProcessorPipeline {
       .transformed(by: CGAffineTransform(scaleX: e.width / we.width, y: e.height / we.height))
   }
 
-  private func updateFaceTrackingTarget(on pixelBuffer: CVPixelBuffer) {
+  private func updateFaceTrackingTarget(on image: CIImage) {
     let req = VNDetectFaceRectanglesRequest()
-    let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, options: [:])
+    let handler = VNImageRequestHandler(ciImage: image, options: [.ciContext: ciContext])
     try? handler.perform([req])
     guard let faces = req.results, !faces.isEmpty else {
       targetCropNormalized = CGRect(x: 0.0, y: 0.0, width: 1.0, height: 1.0)
@@ -298,8 +302,8 @@ final class FrameProcessorPipeline {
       (targetCropNormalized.size.height - currentCropNormalized.size.height) * alpha
   }
 
-  private func updatePersonSegmentationMask(on pixelBuffer: CVPixelBuffer) {
-    let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, options: [:])
+  private func updatePersonSegmentationMask(on image: CIImage) {
+    let handler = VNImageRequestHandler(ciImage: image, options: [.ciContext: ciContext])
     try? handler.perform([segmentationRequest])
     if let obs = segmentationRequest.results?.first {
       latestPersonMaskImage = CIImage(cvPixelBuffer: obs.pixelBuffer)
@@ -317,23 +321,41 @@ final class FrameProcessorPipeline {
       return nil
     }
 
-    let e = image.extent
-    let scaled = image
-      .transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
-      .transformed(
-        by: CGAffineTransform(
-          scaleX: CGFloat(width) / max(1.0, e.width),
-          y: CGFloat(height) / max(1.0, e.height)
-        )
-      )
+    let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+    let fitted = Self.aspectPreservingFit(image, into: bounds)
 
     ciContext.render(
-      scaled,
+      fitted,
       to: outBuffer,
-      bounds: CGRect(x: 0, y: 0, width: width, height: height),
+      bounds: bounds,
       colorSpace: CGColorSpace(name: CGColorSpace.itur_709)
     )
     return outBuffer
+  }
+
+  /// Scales `image` uniformly into `bounds` (origin `0,0`), never stretching it.
+  ///
+  /// Same orientation (e.g. 4:3 or 16:9 into 16:9): center-crop to fill. Portrait into
+  /// landscape or the reverse: fit with black bars, so a phone held upright still shows the
+  /// whole subject instead of a sliver of it.
+  static func aspectPreservingFit(_ image: CIImage, into bounds: CGRect) -> CIImage {
+    let e = image.extent
+    guard e.width >= 1, e.height >= 1 else { return image }
+    let sx = bounds.width / e.width
+    let sy = bounds.height / e.height
+    let sameOrientation = (e.width >= e.height) == (bounds.width >= bounds.height)
+    let scale = sameOrientation ? max(sx, sy) : min(sx, sy)
+    let tx = (bounds.width - e.width * scale) / 2
+    let ty = (bounds.height - e.height * scale) / 2
+    let placed = image
+      .transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+      .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+      .transformed(by: CGAffineTransform(translationX: tx, y: ty))
+    if sameOrientation {
+      return placed.cropped(to: bounds)
+    }
+    let black = CIImage(color: CIColor.black).cropped(to: bounds)
+    return placed.composited(over: black)
   }
 
   /// Hardware Apple Silicon `MetalFX` (`MTLFXSpatialScaler`) 1080p -> 4K spatial super-resolution.
