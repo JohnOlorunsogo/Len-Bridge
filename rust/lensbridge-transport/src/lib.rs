@@ -439,6 +439,73 @@ mod tests {
     }
 
     #[test]
+    fn micro_nack_retransmit_after_a_slow_wifi_round_trip_still_completes_the_frame() {
+        let key = [0x6Du8; 32];
+        let tag = 0x4C45;
+        let sealer =
+            StatelessMediaSealer::new(MediaCipherSuite::Aes256Gcm, &key, 1, MediaDirection::AndroidToMac);
+        let opener =
+            StatelessMediaOpener::new(MediaCipherSuite::Aes256Gcm, &key, 1, MediaDirection::AndroidToMac);
+        let mut packetizer = MediaPacketizer::new(tag, sealer);
+        let mut reassembler = MediaReassembler::new(tag, opener, ReassemblerConfig::default());
+        let meta = |is_idr| OutboundFrameMeta {
+            stream_id: StreamId::Video,
+            codec: WireCodecId::Hevc,
+            capture_pts_us: 4_000_000,
+            is_idr,
+            is_config: false,
+            rotation: RotationQuadrant::Deg0,
+            mirror_horizontal: false,
+            clock_discontinuity: false,
+            enable_xor_fec: true,
+        };
+
+        let (_, idr) = packetizer.packetize_frame(meta(true), &[0x01; 4_000]).unwrap();
+        for p in &idr {
+            reassembler.ingest_packet(0, &p.bytes).unwrap();
+        }
+
+        // P-frame loses two packets in one FEC block; the NACK fires at the reorder window.
+        let (_, pf) = packetizer.packetize_frame(meta(false), &[0x02; 8_000]).unwrap();
+        for (i, p) in pf.iter().enumerate() {
+            if i != 1 && i != 2 {
+                reassembler.ingest_packet(16_000, &p.bytes).unwrap();
+            }
+        }
+        let nack = reassembler
+            .poll_timers(20_000)
+            .actions
+            .into_iter()
+            .find_map(|a| match a {
+                RecoveryAction::SendMicroNack { missing_packet_seqs, .. } => Some(missing_packet_seqs),
+                _ => None,
+            })
+            .expect("Micro-NACK expected");
+
+        // The retransmit lands 22 ms after the frame's first packet (18 ms Wi-Fi round trip).
+        // The UDP receive thread polls timers every ~4 ms while waiting for it.
+        let mut frames = Vec::new();
+        let mut actions = Vec::new();
+        for now in (24_000..38_000).step_by(4_000) {
+            let step = reassembler.poll_timers(now);
+            frames.extend(step.frames);
+            actions.extend(step.actions);
+        }
+        for r in packetizer.lookup_retransmits(&nack) {
+            let step = reassembler.ingest_packet(38_000, &r).unwrap();
+            frames.extend(step.frames);
+            actions.extend(step.actions);
+        }
+        assert_eq!(frames.len(), 1, "P-frame must complete from the retransmit");
+        assert!(!frames[0].is_idr);
+        assert!(
+            !actions.iter().any(|a| matches!(a, RecoveryAction::SendPli { .. })),
+            "no keyframe request when the retransmit arrives in time"
+        );
+        assert_eq!(reassembler.stats_plis_sent, 0);
+    }
+
+    #[test]
     fn mid_stream_config_frame_preserves_subsequent_pframe_continuity() {
         let key = [0x55u8; 32];
         let tag = 0x4C42;

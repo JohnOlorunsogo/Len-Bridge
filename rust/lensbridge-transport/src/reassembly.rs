@@ -218,7 +218,11 @@ impl InFlightFrame {
 pub struct ReassemblerConfig {
     /// Time to wait for out-of-order Wi-Fi packets before firing a 1-RTT `MicroNack` (`4_000` us).
     pub reorder_window_us: u64,
-    /// Maximum hold time before expiring an incomplete frame and requesting PLI (`14_000` us).
+    /// Maximum hold time before expiring an incomplete frame and requesting PLI (`32_000` us).
+    ///
+    /// Must cover the reorder window plus one real Wi-Fi round trip for the Micro-NACK
+    /// retransmit (often 10–20 ms under load); expiring sooner throws the frame away and forces
+    /// a full keyframe instead.
     pub max_frame_hold_us: u64,
     /// Minimum interval between outbound PLI requests to prevent IDR storms (`120_000` us).
     pub min_pli_interval_us: u64,
@@ -228,7 +232,7 @@ impl Default for ReassemblerConfig {
     fn default() -> Self {
         Self {
             reorder_window_us: 4_000,
-            max_frame_hold_us: 14_000,
+            max_frame_hold_us: 32_000,
             min_pli_interval_us: 120_000,
         }
     }
