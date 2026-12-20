@@ -18,6 +18,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.util.Log
 import android.util.Range
 import android.view.OrientationEventListener
@@ -96,6 +97,8 @@ class CameraEncoderPipeline(private val context: Context) {
     @Volatile private var deviceOrientationDeg: Int = 0
     @Volatile private var activeSensorOrientationDeg: Int = 90
     @Volatile private var activeFrontFacing: Boolean = false
+    @Volatile private var timestampSourceRealtime: Boolean = false
+    @Volatile private var lastOutputPtsNs: Long = 0L
 
     private val orientationListener =
         object : OrientationEventListener(context) {
@@ -539,6 +542,10 @@ class CameraEncoderPipeline(private val context: Context) {
                         info: MediaCodec.BufferInfo,
                     ) {
                         try {
+                            val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                            if (!isConfig && info.presentationTimeUs > 0L) {
+                                lastOutputPtsNs = info.presentationTimeUs * 1000L
+                            }
                             if (info.size > 0 && NativeMediaBridge.isLoaded) {
                                 val outBuf = mc.getOutputBuffer(index)
                                 if (outBuf != null && outBuf.isDirect) {
@@ -570,6 +577,12 @@ class CameraEncoderPipeline(private val context: Context) {
                     override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) {
                         // Also push csd-0 / csd-1 parameter sets into Rust cache immediately
                         // for OEMs that ignore KEY_PREPEND_HEADER_TO_SYNC_FRAMES.
+                        val configPtsNs = EncoderTimestamps.configPtsNs(
+                            lastOutputPtsNs,
+                            timestampSourceRealtime,
+                            SystemClock.elapsedRealtimeNanos(),
+                            System.nanoTime(),
+                        )
                         for (csdKey in listOf("csd-0", "csd-1", "csd-2")) {
                             val csd = format.getByteBuffer(csdKey) ?: continue
                             if (csd.remaining() > 0 && NativeMediaBridge.isLoaded) {
@@ -580,7 +593,7 @@ class CameraEncoderPipeline(private val context: Context) {
                                     direct,
                                     0,
                                     direct.remaining(),
-                                    0L,
+                                    configPtsNs,
                                     MediaCodec.BUFFER_FLAG_CODEC_CONFIG,
                                     usingHevc,
                                     currentRotationQuadrant(),
@@ -762,10 +775,15 @@ class CameraEncoderPipeline(private val context: Context) {
             activeSensorOrientationDeg = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
             activeFrontFacing =
                 chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+            timestampSourceRealtime =
+                chars.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+                    CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
         } catch (_: Exception) {
             activeSensorOrientationDeg = 90
             activeFrontFacing = false
+            timestampSourceRealtime = false
         }
+        lastOutputPtsNs = 0L
     }
 
     /** Clockwise quadrant for the frame being encoded now, from sensor mount + phone pose. */
