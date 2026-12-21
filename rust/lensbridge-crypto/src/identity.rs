@@ -65,12 +65,7 @@ impl StaticIdentity {
 
     /// Short 8-hex-character fingerprint of the public key for UI display and mDNS TXT.
     pub fn public_fingerprint(&self) -> String {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(self.public_key);
-        format!(
-            "{:02x}{:02x}{:02x}{:02x}",
-            digest[0], digest[1], digest[2], digest[3]
-        )
+        public_key_fingerprint(&self.public_key)
     }
 }
 
@@ -157,6 +152,17 @@ impl QrPairingPayload {
 }
 
 /// Helper decoding a 32-byte Base64URL string into a fixed array.
+/// Short 8-hex-character SHA-256 fingerprint of an X25519 public key, as shown on both
+/// devices' pairing screens.
+pub fn public_key_fingerprint(public_key: &[u8; 32]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(public_key);
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    )
+}
+
 pub fn decode_exact_32(b64: &str) -> Result<[u8; 32], CryptoError> {
     let bytes = URL_SAFE_NO_PAD
         .decode(b64)

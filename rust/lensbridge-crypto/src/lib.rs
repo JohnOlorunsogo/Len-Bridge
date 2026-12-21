@@ -13,7 +13,9 @@ pub use handshake::{
     CompletedHandshake, ControlCipher, DirectionalMediaKeys, MAX_CONTROL_PLAINTEXT,
     NoiseControlHandshake, generate_media_seed,
 };
-pub use identity::{QR_URI_PREFIX, QrPairingPayload, StaticIdentity, decode_exact_32};
+pub use identity::{
+    QR_URI_PREFIX, QrPairingPayload, StaticIdentity, decode_exact_32, public_key_fingerprint,
+};
 
 use thiserror::Error;
 

@@ -279,6 +279,16 @@ let mut var_mediaUdpPort = <u16>::sse_decode(deserializer);
 return crate::api::FfiIdentityBundle{private_key_b64: var_privateKeyB64, public_key_b64: var_publicKeyB64, public_fingerprint: var_publicFingerprint, control_port: var_controlPort, media_udp_port: var_mediaUdpPort};}
                 }
                 
+                impl SseDecode for crate::api::FfiPairingResult {
+                    // Codec=Sse (Serialization based), see doc to use other codecs
+                    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {let mut var_hostPublicKeyB64 = <String>::sse_decode(deserializer);
+let mut var_hostFingerprint = <String>::sse_decode(deserializer);
+let mut var_hostIp = <String>::sse_decode(deserializer);
+let mut var_controlPort = <u16>::sse_decode(deserializer);
+let mut var_hostName = <String>::sse_decode(deserializer);
+return crate::api::FfiPairingResult{host_public_key_b64: var_hostPublicKeyB64, host_fingerprint: var_hostFingerprint, host_ip: var_hostIp, control_port: var_controlPort, host_name: var_hostName};}
+                }
+                
                 impl SseDecode for crate::api::FfiQrPairingTicket {
                     // Codec=Sse (Serialization based), see doc to use other codecs
                     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {let mut var_qrUri = <String>::sse_decode(deserializer);
@@ -501,6 +511,24 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::FfiIdentityBundle> for crate:
             }
         }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+            impl flutter_rust_bridge::IntoDart for crate::api::FfiPairingResult {
+                fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+                    [
+                    self.host_public_key_b64.into_into_dart().into_dart(),
+self.host_fingerprint.into_into_dart().into_dart(),
+self.host_ip.into_into_dart().into_dart(),
+self.control_port.into_into_dart().into_dart(),
+self.host_name.into_into_dart().into_dart()
+                ].into_dart()
+                }
+            }
+            impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::FfiPairingResult {}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::FfiPairingResult> for crate::api::FfiPairingResult {
+            fn into_into_dart(self) -> crate::api::FfiPairingResult {
+                self
+            }
+        }
+// Codec=Dco (DartCObject based), see doc to use other codecs
             impl flutter_rust_bridge::IntoDart for crate::api::FfiQrPairingTicket {
                 fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
                     [
@@ -597,6 +625,15 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::FfiSessionStatus> for crate::
 <String>::sse_encode(self.public_fingerprint, serializer);
 <u16>::sse_encode(self.control_port, serializer);
 <u16>::sse_encode(self.media_udp_port, serializer);}
+                }
+                
+                impl SseEncode for crate::api::FfiPairingResult {
+                    // Codec=Sse (Serialization based), see doc to use other codecs
+                    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {<String>::sse_encode(self.host_public_key_b64, serializer);
+<String>::sse_encode(self.host_fingerprint, serializer);
+<String>::sse_encode(self.host_ip, serializer);
+<u16>::sse_encode(self.control_port, serializer);
+<String>::sse_encode(self.host_name, serializer);}
                 }
                 
                 impl SseEncode for crate::api::FfiQrPairingTicket {

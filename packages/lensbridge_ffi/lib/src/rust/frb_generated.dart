@@ -113,7 +113,7 @@ abstract class LensBridgeRustLibApi extends BaseApi {
 
   String crateApiLensbridgeHealthCheck();
 
-  Future<String> crateApiPairAndroidFromQr({
+  Future<FfiPairingResult> crateApiPairAndroidFromQr({
     required String qrUri,
     required String androidDeviceName,
   });
@@ -396,7 +396,7 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
       const TaskConstMeta(debugName: "lensbridge_health_check", argNames: []);
 
   @override
-  Future<String> crateApiPairAndroidFromQr({
+  Future<FfiPairingResult> crateApiPairAndroidFromQr({
     required String qrUri,
     required String androidDeviceName,
   }) {
@@ -414,7 +414,7 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
           );
         },
         codec: SseCodec(
-          decodeSuccessData: sse_decode_String,
+          decodeSuccessData: sse_decode_ffi_pairing_result,
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiPairAndroidFromQrConstMeta,
@@ -792,6 +792,21 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
   }
 
   @protected
+  FfiPairingResult dco_decode_ffi_pairing_result(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 5)
+      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
+    return FfiPairingResult(
+      hostPublicKeyB64: dco_decode_String(arr[0]),
+      hostFingerprint: dco_decode_String(arr[1]),
+      hostIp: dco_decode_String(arr[2]),
+      controlPort: dco_decode_u_16(arr[3]),
+      hostName: dco_decode_String(arr[4]),
+    );
+  }
+
+  @protected
   FfiQrPairingTicket dco_decode_ffi_qr_pairing_ticket(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
@@ -988,6 +1003,23 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
       publicFingerprint: var_publicFingerprint,
       controlPort: var_controlPort,
       mediaUdpPort: var_mediaUdpPort,
+    );
+  }
+
+  @protected
+  FfiPairingResult sse_decode_ffi_pairing_result(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_hostPublicKeyB64 = sse_decode_String(deserializer);
+    var var_hostFingerprint = sse_decode_String(deserializer);
+    var var_hostIp = sse_decode_String(deserializer);
+    var var_controlPort = sse_decode_u_16(deserializer);
+    var var_hostName = sse_decode_String(deserializer);
+    return FfiPairingResult(
+      hostPublicKeyB64: var_hostPublicKeyB64,
+      hostFingerprint: var_hostFingerprint,
+      hostIp: var_hostIp,
+      controlPort: var_controlPort,
+      hostName: var_hostName,
     );
   }
 
@@ -1222,6 +1254,19 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
     sse_encode_String(self.publicFingerprint, serializer);
     sse_encode_u_16(self.controlPort, serializer);
     sse_encode_u_16(self.mediaUdpPort, serializer);
+  }
+
+  @protected
+  void sse_encode_ffi_pairing_result(
+    FfiPairingResult self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.hostPublicKeyB64, serializer);
+    sse_encode_String(self.hostFingerprint, serializer);
+    sse_encode_String(self.hostIp, serializer);
+    sse_encode_u_16(self.controlPort, serializer);
+    sse_encode_String(self.hostName, serializer);
   }
 
   @protected

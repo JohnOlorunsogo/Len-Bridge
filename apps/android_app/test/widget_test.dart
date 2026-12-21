@@ -122,13 +122,23 @@ void main() {
   );
 
   testWidgets(
-    'persists real Mac LAN IP and control port from QR ticket and shows Reconnect when standby',
+    'pins the IP that connected and the Mac fingerprint reported by Rust, '
+    'and shows Reconnect when standby',
     (WidgetTester tester) async {
       await tester.binding.setSurfaceSize(const Size(430, 932));
       addTearDown(() => tester.binding.setSurfaceSize(null));
 
+      // The QR lists 169.254.1.5 / 192.168.1.42 / 127.0.0.1, but only the
+      // second Mac interface answered: that one must be pinned.
       final bridge = FakeBridgeControllerClient(
         snapshot: const TelemetrySnapshot(phase: ContinuityPhase.idle),
+        pairingResult: const QrPairingResult(
+          hostPublicKeyB64: 'MacStaticKeyB64MacStaticKeyB64MacStaticKey0',
+          hostFingerprint: '9f86d081',
+          hostIp: '192.168.1.42',
+          controlPort: 55519,
+          hostName: 'Johns-MacBook-Pro',
+        ),
       );
       final native = FakeAndroidNativeClient();
       final vault = InMemoryAndroidSecureVault();
@@ -164,6 +174,9 @@ void main() {
       final pinned = PairedDevice.fromJsonString(savedRaw!);
       expect(pinned.lastHostIp, '192.168.1.42');
       expect(pinned.controlPort, 55519);
+      expect(pinned.fingerprint, '9f86d081', reason: 'same as the Mac screen');
+      expect(pinned.publicKeyB64, 'MacStaticKeyB64MacStaticKeyB64MacStaticKey0');
+      expect(pinned.name, 'Johns-MacBook-Pro');
 
       // On returning to the viewfinder in Armed standby, Reconnect must be available.
       expect(find.text('Reconnect'), findsOneWidget);

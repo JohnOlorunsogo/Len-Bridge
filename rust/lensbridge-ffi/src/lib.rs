@@ -71,9 +71,9 @@ mod tests {
 
         // 2. Generate QR pairing ticket on localhost and pair Android over real TCP Noise_XXpsk3!
         let ticket = create_qr_pairing_ticket(vec!["127.0.0.1".into()]).expect("qr ticket");
-        let pinned_pub =
+        let paired =
             pair_android_from_qr(ticket.qr_uri, "Samsung Galaxy S24".into()).expect("pair ok");
-        assert!(!pinned_pub.is_empty());
+        assert!(!paired.host_public_key_b64.is_empty());
 
         // 3. Push an Annex-B HEVC IDR frame from Android side -> encrypted UDP -> Mac reassembler -> C callback!
         let mut annex_b = Vec::new();
@@ -138,10 +138,11 @@ mod tests {
         let ticket = mac
             .create_qr_ticket(vec!["169.254.254.254".into(), "127.0.0.1".into()])
             .expect("qr ticket");
-        let host_pub = android
+        let paired = android
             .pair_android_from_qr(ticket.qr_uri, "Redmi Note 13".into())
             .expect("qr pair");
-        assert_eq!(host_pub, mac_bundle.public_key_b64);
+        assert_eq!(paired.host_public_key_b64, mac_bundle.public_key_b64);
+        assert_eq!(paired.host_ip, "127.0.0.1");
 
         // Wait for Android to receive StartStream and transition to streaming phase.
         let mut saw_start = false;
@@ -216,7 +217,7 @@ mod tests {
             .connect_paired_host(
                 "127.0.0.1".into(),
                 mac_bundle.control_port,
-                host_pub,
+                paired.host_public_key_b64.clone(),
                 "Redmi Note 13".into(),
             )
             .expect("Noise_IK reconnect must succeed even when Mac has active QR ticket");

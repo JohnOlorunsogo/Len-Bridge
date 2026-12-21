@@ -30,6 +30,19 @@ pub struct FfiQrPairingTicket {
     pub expires_unix_sec: u64,
 }
 
+/// Result of a successful QR pairing on Android: what to pin for later `Noise_IK` reconnects.
+#[derive(Debug, Clone)]
+pub struct FfiPairingResult {
+    /// Mac static X25519 public key (base64url).
+    pub host_public_key_b64: String,
+    /// 8-hex SHA-256 fingerprint, identical to the one the Mac displays.
+    pub host_fingerprint: String,
+    /// The QR candidate IP that actually accepted the connection.
+    pub host_ip: String,
+    pub control_port: u16,
+    pub host_name: String,
+}
+
 /// Discovered USB, ADB, BLE, or Bonjour/mDNS peer summary.
 #[derive(Debug, Clone)]
 pub struct FfiDiscoveredPeer {
@@ -113,7 +126,10 @@ pub fn create_qr_pairing_ticket(candidate_ips: Vec<String>) -> Result<FfiQrPairi
 
 /// Executes `Noise_XXpsk3` mutual pairing from Android using a scanned `lensbridge://pair?d=...` QR URI.
 /// Returns the verified macOS X25519 static public key (Base64URL) for secure storage pinning.
-pub fn pair_android_from_qr(qr_uri: String, android_device_name: String) -> Result<String, String> {
+pub fn pair_android_from_qr(
+    qr_uri: String,
+    android_device_name: String,
+) -> Result<FfiPairingResult, String> {
     global_runtime().pair_android_from_qr(qr_uri, android_device_name)
 }
 

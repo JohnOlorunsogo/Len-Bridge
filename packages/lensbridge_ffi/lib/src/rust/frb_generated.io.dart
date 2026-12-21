@@ -40,6 +40,9 @@ abstract class LensBridgeRustLibApiImplPlatform
   FfiIdentityBundle dco_decode_ffi_identity_bundle(dynamic raw);
 
   @protected
+  FfiPairingResult dco_decode_ffi_pairing_result(dynamic raw);
+
+  @protected
   FfiQrPairingTicket dco_decode_ffi_qr_pairing_ticket(dynamic raw);
 
   @protected
@@ -103,6 +106,9 @@ abstract class LensBridgeRustLibApiImplPlatform
   FfiIdentityBundle sse_decode_ffi_identity_bundle(
     SseDeserializer deserializer,
   );
+
+  @protected
+  FfiPairingResult sse_decode_ffi_pairing_result(SseDeserializer deserializer);
 
   @protected
   FfiQrPairingTicket sse_decode_ffi_qr_pairing_ticket(
@@ -176,6 +182,12 @@ abstract class LensBridgeRustLibApiImplPlatform
   @protected
   void sse_encode_ffi_identity_bundle(
     FfiIdentityBundle self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_ffi_pairing_result(
+    FfiPairingResult self,
     SseSerializer serializer,
   );
 

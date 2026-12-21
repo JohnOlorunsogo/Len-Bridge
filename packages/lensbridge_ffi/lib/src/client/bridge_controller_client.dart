@@ -30,6 +30,33 @@ class QrPairingTicket {
   final int expiresUnixSec;
 }
 
+/// What Android pins after a successful QR pairing.
+class QrPairingResult {
+  /// Creates an immutable [QrPairingResult].
+  const QrPairingResult({
+    required this.hostPublicKeyB64,
+    required this.hostFingerprint,
+    required this.hostIp,
+    required this.controlPort,
+    required this.hostName,
+  });
+
+  /// macOS static X25519 public key (base64url).
+  final String hostPublicKeyB64;
+
+  /// 8-character SHA-256 fingerprint, identical to the one the Mac displays.
+  final String hostFingerprint;
+
+  /// The QR candidate IP that actually accepted the connection.
+  final String hostIp;
+
+  /// macOS TCP control port.
+  final int controlPort;
+
+  /// macOS host name.
+  final String hostName;
+}
+
 /// Immutable node identity keys returned during initialization.
 class NodeIdentityBundle {
   /// Creates an immutable [NodeIdentityBundle].
@@ -159,7 +186,7 @@ abstract interface class BridgeControllerClient {
   QrPairingTicket createQrTicket(List<String> candidateIps);
 
   /// Pairs Android to macOS using a scanned `lensbridge://pair?d=...` QR URI.
-  Future<String> pairFromQr({
+  Future<QrPairingResult> pairFromQr({
     required String qrUri,
     required String androidDeviceName,
   });
@@ -291,13 +318,22 @@ class RustBridgeControllerClient implements BridgeControllerClient {
   }
 
   @override
-  Future<String> pairFromQr({
+  Future<QrPairingResult> pairFromQr({
     required String qrUri,
     required String androidDeviceName,
-  }) => rust_api.pairAndroidFromQr(
-    qrUri: qrUri,
-    androidDeviceName: androidDeviceName,
-  );
+  }) async {
+    final r = await rust_api.pairAndroidFromQr(
+      qrUri: qrUri,
+      androidDeviceName: androidDeviceName,
+    );
+    return QrPairingResult(
+      hostPublicKeyB64: r.hostPublicKeyB64,
+      hostFingerprint: r.hostFingerprint,
+      hostIp: r.hostIp,
+      controlPort: r.controlPort,
+      hostName: r.hostName,
+    );
+  }
 
   @override
   Future<String> connectPinnedHost({
@@ -448,8 +484,19 @@ class RustBridgeControllerClient implements BridgeControllerClient {
 /// Deterministic in-memory [BridgeControllerClient] for fast widget & WCAG tests.
 class FakeBridgeControllerClient implements BridgeControllerClient {
   /// Creates a [FakeBridgeControllerClient] with optional initial [snapshot].
-  FakeBridgeControllerClient({TelemetrySnapshot? snapshot})
-    : _snapshot =
+  FakeBridgeControllerClient({
+    TelemetrySnapshot? snapshot,
+    QrPairingResult? pairingResult,
+  }) : _pairingResult =
+           pairingResult ??
+           const QrPairingResult(
+             hostPublicKeyB64: 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+             hostFingerprint: 'a1b2c3d4',
+             hostIp: '192.168.1.42',
+             controlPort: 55501,
+             hostName: 'MacBook Studio',
+           ),
+       _snapshot =
           snapshot ??
           const TelemetrySnapshot(
             phase: ContinuityPhase.streamingUsb,
@@ -465,6 +512,7 @@ class FakeBridgeControllerClient implements BridgeControllerClient {
           );
 
   TelemetrySnapshot _snapshot;
+  final QrPairingResult _pairingResult;
 
   @override
   String healthCheck() => 'fake-bridge-ready';
@@ -493,7 +541,7 @@ class FakeBridgeControllerClient implements BridgeControllerClient {
       );
 
   @override
-  Future<String> pairFromQr({
+  Future<QrPairingResult> pairFromQr({
     required String qrUri,
     required String androidDeviceName,
   }) async {
@@ -502,7 +550,7 @@ class FakeBridgeControllerClient implements BridgeControllerClient {
       pairedDeviceName: androidDeviceName,
       transport: ConnectionTransport.wifi5Ghz,
     );
-    return 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB';
+    return _pairingResult;
   }
 
   @override

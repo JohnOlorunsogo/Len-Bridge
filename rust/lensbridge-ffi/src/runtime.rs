@@ -844,7 +844,7 @@ impl BridgeRuntime {
         self: &Arc<Self>,
         qr_uri: String,
         android_device_name: String,
-    ) -> Result<String, String> {
+    ) -> Result<crate::api::FfiPairingResult, String> {
         let now_sec = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -966,7 +966,13 @@ impl BridgeRuntime {
             qr.host_name.clone(),
         )?;
 
-        Ok(URL_SAFE_NO_PAD.encode(host_pub))
+        Ok(crate::api::FfiPairingResult {
+            host_public_key_b64: URL_SAFE_NO_PAD.encode(host_pub),
+            host_fingerprint: lensbridge_crypto::public_key_fingerprint(&host_pub),
+            host_ip: addr.ip().to_string(),
+            control_port: addr.port(),
+            host_name: confirm.device_name.clone(),
+        })
     }
 
     pub(crate) fn connect_paired_host(
@@ -2331,5 +2337,25 @@ mod tests {
         // link at once, long before the 5 s liveness timeout.
         thread::sleep(Duration::from_millis(500));
         assert!(!is_streaming(&mac), "mac phase {}", mac.snapshot_status().phase);
+    }
+
+    #[test]
+    fn qr_pairing_reports_the_ip_that_connected_and_the_mac_fingerprint() {
+        let (mac, phone) = paired_pair("Endpoint");
+        // First candidate (TEST-NET-3) is unreachable, so pairing succeeds via loopback.
+        let ticket = mac
+            .create_qr_ticket(vec!["203.0.113.7".into(), "127.0.0.1".into()])
+            .expect("qr");
+        let paired = phone
+            .pair_android_from_qr(ticket.qr_uri, "Phone".into())
+            .expect("pair");
+        assert_eq!(paired.host_ip, "127.0.0.1", "pin the address that worked");
+        assert_eq!(paired.control_port, ticket.control_port);
+        assert_eq!(paired.host_fingerprint, ticket.host_fingerprint, "matches the Mac's screen");
+        assert_eq!(
+            paired.host_public_key_b64,
+            mac.inner.lock().unwrap().identity.public_key_b64()
+        );
+        assert!(paired.host_name.contains("Endpoint"));
     }
 }
