@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:lensbridge_ffi/lensbridge_ffi.dart';
 import 'package:logging/logging.dart';
@@ -128,6 +128,17 @@ class MacStudioController extends Notifier<MacStudioState> {
   Timer? _pollTimer;
   StreamSubscription<String>? _extSub;
 
+  /// Whether a LensBridge window is on screen (from the app lifecycle).
+  bool _windowVisible = true;
+
+  /// Mounted widgets that show the live preview (see [PreviewDemandScope]).
+  int _previewViews = 0;
+
+  /// Last value sent to Rust, to avoid redundant demand updates.
+  bool? _previewDemandSent;
+
+  AppLifecycleListener? _lifecycle;
+
   /// Trusted phone keys last written to the vault (JSON list), to save only on change.
   String? _savedTrustedPhonesJson;
 
@@ -136,7 +147,9 @@ class MacStudioController extends Notifier<MacStudioState> {
     ref.onDispose(() {
       _pollTimer?.cancel();
       unawaited(_extSub?.cancel());
+      _lifecycle?.dispose();
     });
+    _lifecycle = AppLifecycleListener(onStateChange: _onLifecycleChanged);
     final bridge = ref.watch(bridgeClientProvider);
     final initialTelemetry = bridge.readTelemetry();
     Future<void>.microtask(_bootstrapAsync);
@@ -148,7 +161,7 @@ class MacStudioController extends Notifier<MacStudioState> {
     final native = ref.read(macNativeClientProvider);
     final vault = ref.read(secureKeyVaultProvider);
 
-    bridge.setCompanionPreviewOpen(isOpen: true);
+    _syncPreviewDemand();
 
     final savedPriv = await vault.readSecret(_keyPriv);
     final savedPub = await vault.readSecret(_keyPub);
@@ -287,6 +300,36 @@ class MacStudioController extends Notifier<MacStudioState> {
           summary: summary,
           isStreaming: snap.phase.isStreaming,
         );
+  }
+
+  /// A widget showing the live preview appeared.
+  void attachPreviewView() {
+    _previewViews++;
+    _syncPreviewDemand();
+  }
+
+  /// A widget showing the live preview went away.
+  void detachPreviewView() {
+    if (_previewViews > 0) _previewViews--;
+    _syncPreviewDemand();
+  }
+
+  void _onLifecycleChanged(AppLifecycleState next) {
+    // `inactive` = visible but not frontmost; `hidden` = Cmd-H, minimized or
+    // closed to the Menu Bar.
+    _windowVisible =
+        next == AppLifecycleState.resumed || next == AppLifecycleState.inactive;
+    _syncPreviewDemand();
+  }
+
+  /// The phone camera only needs to run for the Mac preview while someone can
+  /// see it; otherwise it drops to 0 W armed standby (virtual-camera consumers
+  /// such as Zoom keep it running on their own).
+  void _syncPreviewDemand() {
+    final open = _windowVisible && _previewViews > 0;
+    if (open == _previewDemandSent) return;
+    _previewDemandSent = open;
+    ref.read(bridgeClientProvider).setCompanionPreviewOpen(isOpen: open);
   }
 
   /// Polls the latest Continuity session & telemetry snapshot from Rust.

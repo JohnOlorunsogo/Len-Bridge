@@ -618,7 +618,11 @@ class FakeBridgeControllerClient implements BridgeControllerClient {
   }
 
   @override
-  void setCompanionPreviewOpen({required bool isOpen}) {}
+  void setCompanionPreviewOpen({required bool isOpen}) =>
+      previewOpenCalls.add(isOpen);
+
+  /// Every [setCompanionPreviewOpen] value, in order (for tests).
+  final List<bool> previewOpenCalls = <bool>[];
 
   @override
   void reportStationaryMount({required bool mounted}) {

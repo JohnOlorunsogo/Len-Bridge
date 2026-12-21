@@ -9,6 +9,7 @@ import 'package:lensbridge_ui/lensbridge_ui.dart';
 import '../../services/macos_native_channel.dart';
 import '../../state/macos_studio_providers.dart';
 import 'live_preview_card.dart';
+import 'preview_demand_scope.dart';
 
 /// Primary Continuity Studio panel providing zero-copy live preview, real-time
 /// telemetry, optical lens switching, EV/torch/blackout hardware controls, and
@@ -46,12 +47,15 @@ class StudioControlsView extends ConsumerWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          LivePreviewCard(
-            textureId: textureId,
-            telemetry: telemetry,
-            diagnosticActive: diagnosticActive,
-            showDeskViewGuides: effects.deskView,
-            onToggleDiagnostic: () => unawaited(ctrl.toggleDiagnosticPattern()),
+          PreviewDemandScope(
+            child: LivePreviewCard(
+              textureId: textureId,
+              telemetry: telemetry,
+              diagnosticActive: diagnosticActive,
+              showDeskViewGuides: effects.deskView,
+              onToggleDiagnostic: () =>
+                  unawaited(ctrl.toggleDiagnosticPattern()),
+            ),
           ),
           const SizedBox(height: LensBridgeSpacing.lg),
           HairlineSectionCard(
