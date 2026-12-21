@@ -343,6 +343,14 @@ class MainActivity : FlutterActivity() {
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        val bleReady = BlePermissions.missing(Build.VERSION.SDK_INT) { hasPermission(it) }.isEmpty()
+        if (bleReady && permissions.any { it in BlePermissions.required(Build.VERSION.SDK_INT) }) {
+            // The standby service started before these were granted; let it advertise now.
+            startForegroundCompat(
+                Intent(this, CompanionBleService::class.java)
+                    .setAction(CompanionBleService.ACTION_RETRY_ADVERTISING),
+            )
+        }
         if (audioAwaitingPermission && hasPermission(Manifest.permission.RECORD_AUDIO)) {
             audioAwaitingPermission = false
             // Re-declare the service with the microphone type before capturing audio.

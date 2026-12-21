@@ -18,6 +18,7 @@ import android.bluetooth.le.AdvertiseSettings
 import android.bluetooth.le.BluetoothLeAdvertiser
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -45,6 +46,9 @@ class CompanionBleService : Service(), SensorEventListener {
         private const val CHANNEL_ID = "lensbridge_companion_ble"
         private const val NOTIFICATION_ID = 4201
         const val EXTRA_GATT_PAYLOAD = "gatt_payload"
+
+        /** Start action sent after Bluetooth permissions are granted: retry advertising. */
+        const val ACTION_RETRY_ADVERTISING = "com.tekskillz.lensbridge.action.RETRY_BLE_ADVERTISING"
 
         val SERVICE_UUID: UUID = UUID.fromString("7B93E100-5C4F-4E9B-8A1A-4C454E534252")
         val ENDPOINT_CHAR_UUID: UUID = UUID.fromString("7B93E101-5C4F-4E9B-8A1A-4C454E534252")
@@ -83,8 +87,12 @@ class CompanionBleService : Service(), SensorEventListener {
         intent?.getByteArrayExtra(EXTRA_GATT_PAYLOAD)?.let { payload ->
             if (payload.isNotEmpty()) {
                 advertisedPayload = payload
-                ensureBleGattAdvertising()
             }
+        }
+        // Every start (first launch, payload refresh, or ACTION_RETRY_ADVERTISING once the
+        // user grants Bluetooth permissions) retries whatever has not come up yet.
+        if (advertisedPayload.isNotEmpty()) {
+            ensureBleGattAdvertising()
         }
         return START_STICKY
     }
@@ -190,6 +198,13 @@ class CompanionBleService : Service(), SensorEventListener {
         val bm = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager ?: return
         val adapter = bm.adapter ?: return
         if (!adapter.isEnabled) {
+            return
+        }
+        val missing = BlePermissions.missing(Build.VERSION.SDK_INT) {
+            checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isNotEmpty()) {
+            Log.i(TAG, "BLE proximity waiting for permissions: $missing")
             return
         }
 
