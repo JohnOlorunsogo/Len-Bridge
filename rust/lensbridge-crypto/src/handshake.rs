@@ -89,6 +89,57 @@ pub struct CompletedHandshake {
     pub media_keys: DirectionalMediaKeys,
 }
 
+/// Largest plaintext one Noise transport message can carry (65535-byte message, 16-byte tag).
+pub const MAX_CONTROL_PLAINTEXT: usize = 65_535 - 16;
+
+/// Encrypts and authenticates control-plane messages with the Noise transport keys from a
+/// completed handshake (ChaChaPoly, implicit in-order nonces: one message per TCP frame).
+///
+/// Sending and receiving use independent nonces, so a reader thread and a writer thread can
+/// share one cipher; the mutex is held only while a message is processed.
+pub struct ControlCipher {
+    state: std::sync::Mutex<snow::TransportState>,
+}
+
+impl ControlCipher {
+    /// Wraps the transport state from [`CompletedHandshake::control_transport`].
+    pub fn new(transport: snow::TransportState) -> Self {
+        Self {
+            state: std::sync::Mutex::new(transport),
+        }
+    }
+
+    /// Encrypts one control message (at most [`MAX_CONTROL_PLAINTEXT`] bytes).
+    pub fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        if plaintext.len() > MAX_CONTROL_PLAINTEXT {
+            return Err(CryptoError::Noise("control message too large".into()));
+        }
+        let mut out = vec![0u8; plaintext.len() + 16];
+        let n = self
+            .state
+            .lock()
+            .map_err(|_| CryptoError::Noise("control cipher poisoned".into()))?
+            .write_message(plaintext, &mut out)
+            .map_err(|e| CryptoError::Noise(e.to_string()))?;
+        out.truncate(n);
+        Ok(out)
+    }
+
+    /// Decrypts the next control message. Any failure (tampering, replay, reordering or a
+    /// truncated stream) is fatal for the connection: the nonce sequence cannot recover.
+    pub fn open(&self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let mut out = vec![0u8; ciphertext.len()];
+        let n = self
+            .state
+            .lock()
+            .map_err(|_| CryptoError::Noise("control cipher poisoned".into()))?
+            .read_message(ciphertext, &mut out)
+            .map_err(|_| CryptoError::HandshakeAuthenticationFailed)?;
+        out.truncate(n);
+        Ok(out)
+    }
+}
+
 /// Generates a fresh 256-bit random media seed to carry inside the encrypted Noise handshake.
 pub fn generate_media_seed() -> [u8; 32] {
     let mut seed = [0u8; 32];

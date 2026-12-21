@@ -870,6 +870,7 @@ dependencies = [
  "lensbridge-proto",
  "lensbridge-transport",
  "libc",
+ "prost",
  "serde",
  "serde_json",
  "tokio",

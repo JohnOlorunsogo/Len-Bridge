@@ -15,7 +15,8 @@ use lensbridge_core::{
     ContinuitySessionMachine, KalmanClockSynchronizer, SessionCommand, SessionPhase,
 };
 use lensbridge_crypto::{
-    MediaCipherSuite, MediaDirection, NoiseControlHandshake, QrPairingPayload, StaticIdentity,
+    ControlCipher, MediaCipherSuite, MediaDirection, NoiseControlHandshake, QrPairingPayload,
+    StaticIdentity,
     StatelessMediaOpener, StatelessMediaSealer, decode_exact_32, generate_media_seed,
 };
 use lensbridge_discovery::{
@@ -39,6 +40,7 @@ use lensbridge_transport::pacer::{
 use lensbridge_transport::reassembly::{MediaReassembler, ReassemblerConfig, RecoveryAction};
 use lensbridge_transport::usb_adb::{DEFAULT_LENSBRIDGE_USB_PORT, PureRustAdbClient};
 
+use crate::secure_control::{read_next_sealed_envelope, seal_envelope, try_open_envelope};
 use crate::api::{
     FfiAndroidHardwareCommand, FfiDiscoveredPeer, FfiIdentityBundle, FfiQrPairingTicket,
     FfiSessionStatus,
@@ -125,6 +127,10 @@ pub(crate) struct BridgeRuntime {
     #[cfg(test)]
     suppress_heartbeats: AtomicBool,
 }
+
+/// Control protocol spoken by this build. Version 2 encrypts every envelope after the Noise
+/// handshake ([`crate::secure_control`]); version-1 peers sent them in plaintext.
+const CONTROL_PROTOCOL_VERSION: u32 = 2;
 
 /// Default keepalive interval for an idle control link.
 const CONTROL_HEARTBEAT_INTERVAL_MS: u64 = 1_000;
@@ -379,6 +385,12 @@ impl BridgeRuntime {
         else {
             return Err("expected PairInit handshake start".into());
         };
+        if pair_init.protocol_version < CONTROL_PROTOCOL_VERSION {
+            return Err(format!(
+                "phone speaks control protocol v{}, v{CONTROL_PROTOCOL_VERSION} required: update the Android app",
+                pair_init.protocol_version
+            ));
+        }
 
         let (local_id, active_psk, udp_port, host_name) = {
             let g = self.inner.lock().expect("runtime mutex");
@@ -499,6 +511,9 @@ impl BridgeRuntime {
             done
         };
 
+        // Everything after the handshake is sealed with the Noise transport keys.
+        let cipher = Arc::new(ControlCipher::new(completed.control_transport));
+
         // Install stateless AEAD media opener for UDP receiver!
         let opener = StatelessMediaOpener::new(
             MediaCipherSuite::Aes256Gcm,
@@ -530,7 +545,7 @@ impl BridgeRuntime {
                 })),
             };
             stream
-                .write_all(&encode_framed_envelope(&ack).map_err(|e| e.to_string())?)
+                .write_all(&seal_envelope(&cipher, &ack)?)
                 .map_err(|e| e.to_string())?;
         }
 
@@ -566,9 +581,10 @@ impl BridgeRuntime {
         // gives up on the frame.
         let writer_stream = stream.try_clone().map_err(|e| e.to_string())?;
         let rt_writer = Arc::clone(self);
+        let writer_cipher = Arc::clone(&cipher);
         thread::Builder::new()
             .name("lensbridge-ctrl-tx".into())
-            .spawn(move || rt_writer.run_control_writer(writer_stream, my_gen))
+            .spawn(move || rt_writer.run_control_writer(writer_stream, my_gen, &writer_cipher))
             .map_err(|e| e.to_string())?;
 
         // Reader: the read timeout bounds how long a superseded or silent connection lingers.
@@ -592,8 +608,14 @@ impl BridgeRuntime {
                 Ok(n) => {
                     last_rx = Instant::now();
                     rx_buf.extend_from_slice(&tmp[..n]);
-                    while let Ok(Some(env)) = try_decode_framed_envelope(&mut rx_buf) {
-                        self.handle_inbound_host_envelope(env);
+                    match self.dispatch_sealed(&cipher, &mut rx_buf, |env| {
+                        self.handle_inbound_host_envelope(env)
+                    }) {
+                        Ok(()) => {}
+                        Err(e) => {
+                            eprintln!("[LensBridge] closing control link: {e}");
+                            break;
+                        }
                     }
                 }
                 Err(ref e)
@@ -608,7 +630,20 @@ impl BridgeRuntime {
     }
 
     /// Sends queued control envelopes for connection `my_gen` until it closes or is superseded.
-    fn run_control_writer(&self, mut stream: TcpStream, my_gen: u64) {
+    /// Opens and handles every complete sealed envelope buffered in `rx_buf`.
+    fn dispatch_sealed(
+        &self,
+        cipher: &ControlCipher,
+        rx_buf: &mut BytesMut,
+        mut handle: impl FnMut(ControlEnvelope),
+    ) -> Result<(), String> {
+        while let Some(env) = try_open_envelope(cipher, rx_buf)? {
+            handle(env);
+        }
+        Ok(())
+    }
+
+    fn run_control_writer(&self, mut stream: TcpStream, my_gen: u64, cipher: &ControlCipher) {
         let mut g = self.inner.lock().expect("runtime mutex");
         let cv = Arc::clone(&g.control_tx_cv);
         let mut last_sent = Instant::now();
@@ -644,11 +679,11 @@ impl BridgeRuntime {
             last_sent = Instant::now();
             let mut failed = false;
             for env in batch {
-                if let Ok(framed) = encode_framed_envelope(&env) {
-                    if stream.write_all(&framed).is_err() {
-                        failed = true;
-                        break;
-                    }
+                let written = seal_envelope(cipher, &env)
+                    .and_then(|framed| stream.write_all(&framed).map_err(|e| e.to_string()));
+                if written.is_err() {
+                    failed = true;
+                    break;
                 }
             }
             if failed {
@@ -875,7 +910,7 @@ impl BridgeRuntime {
                 device_id: local_id.public_fingerprint(),
                 device_name: android_device_name,
                 noise_handshake_msg: msg1,
-                protocol_version: 1,
+                protocol_version: CONTROL_PROTOCOL_VERSION,
             })),
         };
         stream
@@ -902,29 +937,32 @@ impl BridgeRuntime {
                 device_id: local_id.public_fingerprint(),
                 device_name: String::new(),
                 noise_handshake_msg: msg3,
-                protocol_version: 1,
+                protocol_version: CONTROL_PROTOCOL_VERSION,
             })),
         };
         stream
             .write_all(&encode_framed_envelope(&fin_env).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
 
-        // Wait for macOS host SessionAck confirming UDP MediaReassembler is armed!
-        let ack_env = read_next_envelope(&mut stream, &mut rx_buf)?;
+        let completed = hs
+            .into_completed(&media_seed, Some(&host_pub))
+            .map_err(|e| e.to_string())?;
+        let cipher = Arc::new(ControlCipher::new(completed.control_transport));
+
+        // Wait for macOS host SessionAck (sealed) confirming UDP MediaReassembler is armed!
+        let ack_env = read_next_sealed_envelope(&mut stream, &mut rx_buf, &cipher)?;
         match ack_env.payload {
             Some(Payload::SessionAck(ack)) if ack.accepted => {}
             _ => return Err("macOS host rejected pairing SessionAck".into()),
         }
 
-        let completed = hs
-            .into_completed(&media_seed, Some(&host_pub))
-            .map_err(|e| e.to_string())?;
-
         self.install_android_sender_session(
             stream,
             rx_buf,
             SocketAddr::new(addr.ip(), confirm.udp_media_port as u16),
-            completed,
+            completed.media_keys,
+            completed.remote_static_public,
+            cipher,
             qr.host_name.clone(),
         )?;
 
@@ -966,7 +1004,7 @@ impl BridgeRuntime {
                 device_id: local_id.public_fingerprint(),
                 device_name: android_device_name,
                 noise_handshake_msg: msg1,
-                protocol_version: 1,
+                protocol_version: CONTROL_PROTOCOL_VERSION,
             })),
         };
         stream
@@ -988,12 +1026,15 @@ impl BridgeRuntime {
             .into_completed(&media_seed, Some(&host_pub))
             .map_err(|e| e.to_string())?;
         let host_name = confirm.device_name.clone();
+        let cipher = Arc::new(ControlCipher::new(completed.control_transport));
 
         self.install_android_sender_session(
             stream,
             rx_buf,
             SocketAddr::new(addr.ip(), confirm.udp_media_port as u16),
-            completed,
+            completed.media_keys,
+            completed.remote_static_public,
+            cipher,
             host_name.clone(),
         )?;
 
@@ -1005,7 +1046,9 @@ impl BridgeRuntime {
         mut stream: TcpStream,
         mut rx_buf: BytesMut,
         peer_udp_addr: SocketAddr,
-        completed: lensbridge_crypto::CompletedHandshake,
+        media_keys: lensbridge_crypto::DirectionalMediaKeys,
+        host_static_public: [u8; 32],
+        cipher: Arc<ControlCipher>,
         host_name: String,
     ) -> Result<(), String> {
         let udp_socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
@@ -1013,8 +1056,8 @@ impl BridgeRuntime {
 
         let sealer = StatelessMediaSealer::new(
             MediaCipherSuite::Aes256Gcm,
-            &completed.media_keys.android_to_mac_key,
-            completed.media_keys.epoch,
+            &media_keys.android_to_mac_key,
+            media_keys.epoch,
             MediaDirection::AndroidToMac,
         );
         let opus_encoder = LowLatencyOpusEncoder::new(1, 64_000).map_err(|e| e.to_string())?;
@@ -1028,7 +1071,7 @@ impl BridgeRuntime {
                 avc_converter: BitstreamConverter::new(WireCodecId::Avc),
                 opus_encoder,
                 audio_staging_f32: Vec::with_capacity(OPUS_FRAME_SAMPLES_PER_CH * 2),
-                packetizer: MediaPacketizer::new(completed.media_keys.session_tag, sealer),
+                packetizer: MediaPacketizer::new(media_keys.session_tag, sealer),
                 enable_xor_fec: true,
             });
         }
@@ -1044,7 +1087,7 @@ impl BridgeRuntime {
             g.active_control_gen = g.active_control_gen.wrapping_add(1);
             let conn_gen = g.active_control_gen;
             g.paired_peer_name = Some(host_name.clone());
-            g.paired_peer_pub = Some(completed.remote_static_public);
+            g.paired_peer_pub = Some(host_static_public);
             g.session.on_client_connected(host_name, observed_transport);
             conn_gen
         };
@@ -1055,15 +1098,17 @@ impl BridgeRuntime {
         thread::Builder::new()
             .name("lensbridge-phone-ctrl".into())
             .spawn(move || {
-                // Drain any envelopes (e.g. StartStream) coalesced into the TCP read buffer
-                // alongside PairConfirm / SessionAck during the handshake!
-                while let Ok(Some(env)) = try_decode_framed_envelope(&mut rx_buf) {
-                    rt_clone.handle_inbound_android_command(env);
-                }
+                // Drain any sealed envelopes (e.g. StartStream) coalesced into the TCP read
+                // buffer alongside PairConfirm / SessionAck during the handshake.
+                let mut link_ok = rt_clone
+                    .dispatch_sealed(&cipher, &mut rx_buf, |env| {
+                        rt_clone.handle_inbound_android_command(env)
+                    })
+                    .is_ok();
                 let mut tmp = [0u8; 2048];
                 let mut last_telemetry = Instant::now();
                 let mut last_rx = Instant::now();
-                loop {
+                while link_ok {
                     {
                         let g = rt_clone.inner.lock().expect("runtime mutex");
                         if g.active_control_gen != my_gen {
@@ -1081,10 +1126,11 @@ impl BridgeRuntime {
                     {
                         last_telemetry = Instant::now();
                         let env = rt_clone.build_android_telemetry_envelope();
-                        if let Ok(framed) = encode_framed_envelope(&env) {
-                            if stream.write_all(&framed).is_err() {
-                                break;
-                            }
+                        let written = seal_envelope(&cipher, &env).and_then(|framed| {
+                            stream.write_all(&framed).map_err(|e| e.to_string())
+                        });
+                        if written.is_err() {
+                            break;
                         }
                     }
 
@@ -1093,25 +1139,29 @@ impl BridgeRuntime {
                         Ok(n) => {
                             last_rx = Instant::now();
                             rx_buf.extend_from_slice(&tmp[..n]);
-                            let mut write_failed = false;
-                            while let Ok(Some(env)) = try_decode_framed_envelope(&mut rx_buf) {
-                                if let Some(Payload::ClockPing(ping)) = env.payload {
-                                    if rt_clone.heartbeats_suppressed() {
-                                        continue;
-                                    }
-                                    let pong = rt_clone.build_clock_pong(ping, last_rx);
-                                    if let Ok(framed) = encode_framed_envelope(&pong) {
-                                        if stream.write_all(&framed).is_err() {
-                                            write_failed = true;
-                                            break;
+                            let mut pongs = Vec::new();
+                            let opened = rt_clone.dispatch_sealed(&cipher, &mut rx_buf, |env| {
+                                match env.payload {
+                                    Some(Payload::ClockPing(ping)) => {
+                                        if !rt_clone.heartbeats_suppressed() {
+                                            pongs.push(rt_clone.build_clock_pong(ping, last_rx));
                                         }
                                     }
-                                    continue;
+                                    _ => rt_clone.handle_inbound_android_command(env),
                                 }
-                                rt_clone.handle_inbound_android_command(env);
+                            });
+                            if let Err(e) = opened {
+                                eprintln!("[LensBridge] closing control link: {e}");
+                                link_ok = false;
                             }
-                            if write_failed {
-                                break;
+                            for pong in pongs {
+                                let written = seal_envelope(&cipher, &pong).and_then(|framed| {
+                                    stream.write_all(&framed).map_err(|e| e.to_string())
+                                });
+                                if written.is_err() {
+                                    link_ok = false;
+                                    break;
+                                }
                             }
                         }
                         Err(ref e)
@@ -2184,5 +2234,102 @@ mod tests {
         assert!(stranger
             .connect_paired_host("127.0.0.1".into(), port, mac_pub, "Stranger".into())
             .is_err());
+    }
+
+    /// Relays one phone connection to the Mac, recording Mac->phone bytes. With `tamper`,
+    /// flips a bit in every phone->Mac chunk after the first (the plaintext `PairInit`).
+    fn spawn_recording_proxy(mac_port: u16, tamper: bool) -> (u16, Arc<Mutex<Vec<u8>>>) {
+        use std::net::Shutdown;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let cap = Arc::clone(&captured);
+        thread::spawn(move || {
+            let (phone, _) = listener.accept().unwrap();
+            let mac = TcpStream::connect(("127.0.0.1", mac_port)).unwrap();
+            let (mut phone_r, mut mac_w) = (phone.try_clone().unwrap(), mac.try_clone().unwrap());
+            thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let mut chunks = 0;
+                while let Ok(n) = phone_r.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    chunks += 1;
+                    if tamper && chunks > 1 {
+                        buf[n - 1] ^= 0x01;
+                    }
+                    if mac_w.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = mac_w.shutdown(Shutdown::Both);
+            });
+            let (mut mac_r, mut phone_w) = (mac, phone);
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = mac_r.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                cap.lock().unwrap().extend_from_slice(&buf[..n]);
+                if phone_w.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            let _ = phone_w.shutdown(Shutdown::Both);
+        });
+        (proxy_port, captured)
+    }
+
+    /// Pairs by QR, then reconnects with IK through a recording proxy.
+    fn reconnect_through_proxy(
+        tag: &str,
+        tamper: bool,
+    ) -> (Arc<BridgeRuntime>, Arc<BridgeRuntime>, Arc<Mutex<Vec<u8>>>) {
+        let (mac, phone) = paired_pair(tag);
+        for rt in [&mac, &phone] {
+            rt.heartbeat_interval_ms.store(100, Ordering::Relaxed);
+        }
+        pair(&mac, &phone);
+        let mac_pub = mac.inner.lock().unwrap().identity.public_key_b64();
+        let port = mac.inner.lock().unwrap().control_port;
+        phone.disconnect_peer();
+        thread::sleep(Duration::from_millis(150));
+
+        let (proxy_port, captured) = spawn_recording_proxy(port, tamper);
+        phone
+            .connect_paired_host("127.0.0.1".into(), proxy_port, mac_pub, "Phone".into())
+            .expect("IK reconnect via proxy");
+        thread::sleep(Duration::from_millis(200));
+        (mac, phone, captured)
+    }
+
+    #[test]
+    fn camera_commands_are_not_readable_on_the_wire() {
+        let (mac, phone, captured) = reconnect_through_proxy("Wire", false);
+        let marker = "lens-MARKER-7f3a9c";
+        phone.drain_android_commands();
+        mac.enqueue_camera_control(make_set_lens_payload(marker.into(), 2.0));
+        thread::sleep(Duration::from_millis(300));
+
+        assert!(
+            phone.drain_android_commands().iter().any(|c| c.lens_id == marker),
+            "phone must still receive the command"
+        );
+        let wire = captured.lock().unwrap().clone();
+        assert!(wire.len() > 100, "proxy saw the session");
+        assert!(
+            !wire.windows(marker.len()).any(|w| w == marker.as_bytes()),
+            "lens id travelled in plaintext"
+        );
+    }
+
+    #[test]
+    fn tampered_control_frame_closes_the_link() {
+        let (mac, _phone, _) = reconnect_through_proxy("Tamper", true);
+        // Phone telemetry (every 100 ms) arrives with a flipped bit: the Mac must drop the
+        // link at once, long before the 5 s liveness timeout.
+        thread::sleep(Duration::from_millis(500));
+        assert!(!is_streaming(&mac), "mac phase {}", mac.snapshot_status().phase);
     }
 }

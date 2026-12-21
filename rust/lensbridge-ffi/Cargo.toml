@@ -21,6 +21,7 @@ lensbridge-crypto = { path = "../lensbridge-crypto" }
 lensbridge-discovery = { path = "../lensbridge-discovery" }
 lensbridge-proto = { path = "../lensbridge-proto" }
 lensbridge-transport = { path = "../lensbridge-transport" }
+prost.workspace = true
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true

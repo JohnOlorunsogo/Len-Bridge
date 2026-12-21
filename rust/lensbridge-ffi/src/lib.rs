@@ -8,6 +8,7 @@ pub mod c_media;
 mod frb_generated;
 pub mod jni_media;
 pub(crate) mod runtime;
+mod secure_control;
 
 #[cfg(test)]
 mod tests {

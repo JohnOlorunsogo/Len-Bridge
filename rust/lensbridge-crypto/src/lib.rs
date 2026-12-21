@@ -10,7 +10,8 @@ pub use aead::{
     StatelessMediaOpener, StatelessMediaSealer, build_explicit_nonce,
 };
 pub use handshake::{
-    CompletedHandshake, DirectionalMediaKeys, NoiseControlHandshake, generate_media_seed,
+    CompletedHandshake, ControlCipher, DirectionalMediaKeys, MAX_CONTROL_PLAINTEXT,
+    NoiseControlHandshake, generate_media_seed,
 };
 pub use identity::{QR_URI_PREFIX, QrPairingPayload, StaticIdentity, decode_exact_32};
 
