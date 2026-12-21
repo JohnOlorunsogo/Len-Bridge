@@ -9,6 +9,7 @@ import 'package:logging/logging.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../services/macos_native_channel.dart';
+import '../services/resilient_key_vault.dart';
 
 /// Immutable UI & session state of the LensBridge macOS Studio & Menu Bar app.
 @immutable
@@ -101,7 +102,7 @@ final Provider<MacNativeHostClient> macNativeClientProvider =
 
 /// Provides the Keychain-backed [SecureKeyVault] (overridable in widget tests).
 final Provider<SecureKeyVault> secureKeyVaultProvider =
-    Provider<SecureKeyVault>((Ref ref) => const FlutterSecureKeyVault());
+    Provider<SecureKeyVault>((Ref ref) => ResilientKeyVault());
 
 /// Whether periodic background telemetry polling is enabled (disabled in
 /// deterministic `testWidgets` to avoid pending timer assertions).
