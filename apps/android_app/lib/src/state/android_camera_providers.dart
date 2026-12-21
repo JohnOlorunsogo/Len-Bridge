@@ -161,6 +161,14 @@ class AndroidCameraController extends Notifier<AndroidCompanionState> {
     bridge.reportStationaryMount(mounted: devStatus.stationaryMounted);
 
     final lenses = await native.discoverOpticalLenses();
+    // The Mac's lens buttons must open these exact camera IDs (e.g. a Redmi's
+    // standalone ultra-wide is a separate physical camera, not zoom 0.5 on "0").
+    bridge.reportCapabilities(
+      manufacturer: devStatus.manufacturer,
+      model: devStatus.deviceModel,
+      sdkInt: devStatus.sdkInt,
+      lenses: lenses,
+    );
     final gattPayload = bridge.buildBleProximityPayload(
       candidateIps: devStatus.localIpv4Addresses,
       mounted: devStatus.stationaryMounted,

@@ -10,6 +10,7 @@ class OpticalLensSelector extends StatelessWidget {
     required this.lenses,
     required this.activeZoomRatio,
     required this.onSelectLens,
+    this.activeLensId,
     super.key,
   });
 
@@ -18,6 +19,10 @@ class OpticalLensSelector extends StatelessWidget {
 
   /// Currently active optical/digital zoom multiplier.
   final double activeZoomRatio;
+
+  /// Camera ID currently open, when known. Needed when two lenses share a zoom
+  /// ratio (a standalone ultra-wide camera opened at 1.0x vs the main camera).
+  final String? activeLensId;
 
   /// Callback fired when the user taps an optical lens pill.
   final ValueChanged<CameraLensInfo> onSelectLens;
@@ -31,7 +36,9 @@ class OpticalLensSelector extends StatelessWidget {
         for (final lens in lenses)
           _LensPillButton(
             lens: lens,
-            isSelected: (lens.zoomRatio - activeZoomRatio).abs() < 0.15,
+            isSelected:
+                (activeLensId == null || lens.lensId == activeLensId) &&
+                (lens.zoomRatio - activeZoomRatio).abs() < 0.15,
             onTap: () => onSelectLens(lens),
           ),
       ],

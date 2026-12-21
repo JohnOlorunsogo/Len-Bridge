@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:lensbridge_ffi/lensbridge_ffi.dart';
@@ -27,6 +28,7 @@ class MacStudioState {
     this.diagnosticFeedEnabled = false,
     this.compactWindowMode = false,
     this.statusBanner,
+    this.lenses = CameraLensInfo.standardPresets,
   });
 
   /// Whether node initialization has completed.
@@ -59,6 +61,9 @@ class MacStudioState {
   /// Whether the app is currently sized as a compact Menu Bar control panel.
   final bool compactWindowMode;
 
+  /// Lens buttons: the phone's reported lenses, or generic presets until then.
+  final List<CameraLensInfo> lenses;
+
   /// Optional transient status message displayed in onboarding/pairing banners.
   final String? statusBanner;
 
@@ -74,6 +79,7 @@ class MacStudioState {
     List<DiscoveredPeer>? usbDevices,
     bool? diagnosticFeedEnabled,
     bool? compactWindowMode,
+    List<CameraLensInfo>? lenses,
     String? statusBanner,
   }) => MacStudioState(
     initialized: initialized ?? this.initialized,
@@ -86,6 +92,7 @@ class MacStudioState {
     usbDevices: usbDevices ?? this.usbDevices,
     diagnosticFeedEnabled: diagnosticFeedEnabled ?? this.diagnosticFeedEnabled,
     compactWindowMode: compactWindowMode ?? this.compactWindowMode,
+    lenses: lenses ?? this.lenses,
     statusBanner: statusBanner ?? this.statusBanner,
   );
 }
@@ -341,6 +348,10 @@ class MacStudioController extends Notifier<MacStudioState> {
     }
     // Cheap compare; writes only after a QR pairing (or migration) adds a phone.
     unawaited(_persistTrustedPhones());
+    final peerLenses = ref.read(bridgeClientProvider).readPeerLenses();
+    if (peerLenses.isNotEmpty && !listEquals(peerLenses, state.lenses)) {
+      state = state.copyWith(lenses: peerLenses);
+    }
     if (snap.phase.isStreaming && state.previewTextureId <= 0) {
       unawaited(_ensurePreviewTextureId());
     }

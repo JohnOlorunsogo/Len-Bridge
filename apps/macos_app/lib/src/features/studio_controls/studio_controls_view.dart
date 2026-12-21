@@ -38,6 +38,9 @@ class StudioControlsView extends ConsumerWidget {
     final integration = ref.watch(
       macStudioProvider.select((MacStudioState s) => s.integrationStatus),
     );
+    final lenses = ref.watch(
+      macStudioProvider.select((MacStudioState s) => s.lenses),
+    );
     final ctrl = ref.read(macStudioProvider.notifier);
 
     return SingleChildScrollView(
@@ -68,6 +71,7 @@ class StudioControlsView extends ConsumerWidget {
           const SizedBox(height: LensBridgeSpacing.lg),
           _HardwareControlsCard(
             telemetry: telemetry,
+            lenses: lenses,
             onSelectLens: ctrl.selectOpticalLens,
             onStepEv: (double delta) =>
                 ctrl.setExposureEv(telemetry.exposureEv + delta),
@@ -193,6 +197,7 @@ class _VirtualCameraInactiveBanner extends StatelessWidget {
 class _HardwareControlsCard extends StatelessWidget {
   const _HardwareControlsCard({
     required this.telemetry,
+    required this.lenses,
     required this.onSelectLens,
     required this.onStepEv,
     required this.onResetEv,
@@ -201,6 +206,7 @@ class _HardwareControlsCard extends StatelessWidget {
   });
 
   final TelemetrySnapshot telemetry;
+  final List<CameraLensInfo> lenses;
   final ValueChanged<CameraLensInfo> onSelectLens;
   final ValueChanged<double> onStepEv;
   final VoidCallback onResetEv;
@@ -218,8 +224,9 @@ class _HardwareControlsCard extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           OpticalLensSelector(
-            lenses: CameraLensInfo.standardPresets,
+            lenses: lenses,
             activeZoomRatio: telemetry.activeZoomRatio,
+            activeLensId: telemetry.activeLensId,
             onSelectLens: onSelectLens,
           ),
           const SizedBox(height: LensBridgeSpacing.lg),

@@ -6,7 +6,7 @@
 import 'frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 /// Lightweight FFI health check verifying `flutter_rust_bridge` v2.13 connectivity.
 String lensbridgeHealthCheck() =>
@@ -130,6 +130,24 @@ void reportAndroidThermalAndBattery({
   isCharging: isCharging,
   thermalLevel: thermalLevel,
 );
+
+/// Android: publishes the phone's real lenses to the Mac (sent now if connected, and again on
+/// every reconnect).
+void reportAndroidCapabilities({
+  required String manufacturer,
+  required String model,
+  required int androidSdkInt,
+  required List<FfiLensCapability> lenses,
+}) => LensBridgeRustLib.instance.api.crateApiReportAndroidCapabilities(
+  manufacturer: manufacturer,
+  model: model,
+  androidSdkInt: androidSdkInt,
+  lenses: lenses,
+);
+
+/// macOS: the lenses the connected phone reported (empty until it does).
+List<FfiLensCapability> getPeerLensCapabilities() =>
+    LensBridgeRustLib.instance.api.crateApiGetPeerLensCapabilities();
 
 /// Drains queued camera/encoder hardware commands on Android.
 List<FfiAndroidHardwareCommand> drainAndroidHardwareCommands() =>
@@ -266,6 +284,49 @@ class FfiIdentityBundle {
           publicFingerprint == other.publicFingerprint &&
           controlPort == other.controlPort &&
           mediaUdpPort == other.mediaUdpPort;
+}
+
+/// One selectable camera lens, as the phone enumerated it.
+class FfiLensCapability {
+  /// Camera2 camera ID to open (a standalone ultra-wide may be e.g. `"2"`).
+  final String lensId;
+  final String label;
+
+  /// `CONTROL_ZOOM_RATIO` to apply when selected.
+  final double zoomRatio;
+  final bool isUltraWide;
+  final bool isTelephoto;
+  final bool supports60Fps;
+
+  const FfiLensCapability({
+    required this.lensId,
+    required this.label,
+    required this.zoomRatio,
+    required this.isUltraWide,
+    required this.isTelephoto,
+    required this.supports60Fps,
+  });
+
+  @override
+  int get hashCode =>
+      lensId.hashCode ^
+      label.hashCode ^
+      zoomRatio.hashCode ^
+      isUltraWide.hashCode ^
+      isTelephoto.hashCode ^
+      supports60Fps.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FfiLensCapability &&
+          runtimeType == other.runtimeType &&
+          lensId == other.lensId &&
+          label == other.label &&
+          zoomRatio == other.zoomRatio &&
+          isUltraWide == other.isUltraWide &&
+          isTelephoto == other.isTelephoto &&
+          supports60Fps == other.supports60Fps;
 }
 
 /// Result of a successful QR pairing on Android: what to pin for later `Noise_IK` reconnects.

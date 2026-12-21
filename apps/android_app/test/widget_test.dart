@@ -61,6 +61,12 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.textContaining('Redmi Note 13 Pro'), findsOneWidget);
+      // The discovered lenses are published so the Mac can offer the same ones.
+      expect(bridge.reportedLenses, isNotEmpty);
+      expect(
+        bridge.reportedLenses.map((l) => l.label),
+        contains('0.5x'),
+      );
 
       // Switch to 0.5x Ultra-Wide lens and toggle Torch.
       await tester.ensureVisible(find.text('0.5x'));

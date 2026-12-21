@@ -248,6 +248,18 @@ abstract interface class BridgeControllerClient {
   /// macOS: sets the phone static keys allowed to reconnect with Noise_IK.
   void setTrustedPeerKeys(List<String> keysB64);
 
+  /// Android: publishes this phone's real lenses to the Mac (re-sent on every
+  /// reconnect).
+  void reportCapabilities({
+    required String manufacturer,
+    required String model,
+    required int sdkInt,
+    required List<CameraLensInfo> lenses,
+  });
+
+  /// macOS: the lenses the connected phone reported (empty until it does).
+  List<CameraLensInfo> readPeerLenses();
+
   /// macOS: trusted phone keys to persist (QR pairing adds to them), or `null`
   /// if [setTrustedPeerKeys] was never called.
   List<String>? getTrustedPeerKeys();
@@ -479,6 +491,45 @@ class RustBridgeControllerClient implements BridgeControllerClient {
 
   @override
   List<String>? getTrustedPeerKeys() => rust_api.getTrustedPeerKeys();
+
+  @override
+  void reportCapabilities({
+    required String manufacturer,
+    required String model,
+    required int sdkInt,
+    required List<CameraLensInfo> lenses,
+  }) => rust_api.reportAndroidCapabilities(
+    manufacturer: manufacturer,
+    model: model,
+    androidSdkInt: sdkInt,
+    lenses: lenses
+        .map(
+          (l) => rust_api.FfiLensCapability(
+            lensId: l.lensId,
+            label: l.label,
+            zoomRatio: l.zoomRatio,
+            isUltraWide: l.isUltraWide,
+            isTelephoto: l.isTelephoto,
+            supports60Fps: l.supports60Fps,
+          ),
+        )
+        .toList(growable: false),
+  );
+
+  @override
+  List<CameraLensInfo> readPeerLenses() => rust_api
+      .getPeerLensCapabilities()
+      .map(
+        (l) => CameraLensInfo(
+          lensId: l.lensId,
+          label: l.label,
+          zoomRatio: l.zoomRatio,
+          isUltraWide: l.isUltraWide,
+          isTelephoto: l.isTelephoto,
+          supports60Fps: l.supports60Fps,
+        ),
+      )
+      .toList(growable: false);
 }
 
 /// Deterministic in-memory [BridgeControllerClient] for fast widget & WCAG tests.
@@ -670,4 +721,21 @@ class FakeBridgeControllerClient implements BridgeControllerClient {
 
   @override
   List<String>? getTrustedPeerKeys() => _trustedPeerKeys;
+
+  /// Lenses passed to [reportCapabilities] (Android side, for tests).
+  List<CameraLensInfo> reportedLenses = const <CameraLensInfo>[];
+
+  /// What [readPeerLenses] returns (macOS side, for tests).
+  List<CameraLensInfo> peerLenses = const <CameraLensInfo>[];
+
+  @override
+  void reportCapabilities({
+    required String manufacturer,
+    required String model,
+    required int sdkInt,
+    required List<CameraLensInfo> lenses,
+  }) => reportedLenses = List<CameraLensInfo>.of(lenses);
+
+  @override
+  List<CameraLensInfo> readPeerLenses() => peerLenses;
 }

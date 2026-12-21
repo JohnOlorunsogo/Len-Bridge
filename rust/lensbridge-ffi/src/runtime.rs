@@ -24,7 +24,7 @@ use lensbridge_discovery::{
 };
 use lensbridge_proto::control::control_envelope::Payload;
 use lensbridge_proto::{
-    ControlEnvelope, PairConfirm, PairInit, RequestKeyframe, SetDeskView, SetExposureCompensation,
+    CapabilitiesReport, ControlEnvelope, LensCapability, PairConfirm, PairInit, RequestKeyframe, SetDeskView, SetExposureCompensation,
     SetLens, SetOledBlackout, SetZoomRatio, StartStream, StopStream, ThermalStatus, ToggleTorch,
     TransportKind, UpdateStreamFormat, VideoFormatSpec, encode_framed_envelope,
     try_decode_framed_envelope,
@@ -78,6 +78,10 @@ struct RuntimeInner {
     /// possession of the on-screen PSK) adds to it. `None` = not configured by the app yet:
     /// the first IK peer is trusted and pinned (migration for Macs paired before pinning).
     trusted_peer_keys: Option<BTreeSet<[u8; 32]>>,
+    /// Android: this phone's capabilities, (re)sent to the Mac on every connection.
+    local_capabilities: Option<CapabilitiesReport>,
+    /// macOS: lenses the connected phone reported.
+    peer_lenses: Vec<LensCapability>,
     session: ContinuitySessionMachine,
     battery_percent: u32,
     is_charging: bool,
@@ -156,6 +160,8 @@ impl BridgeRuntime {
                 paired_peer_name: None,
                 paired_peer_pub: None,
                 trusted_peer_keys: None,
+                local_capabilities: None,
+                peer_lenses: Vec::new(),
                 session: ContinuitySessionMachine::new(),
                 battery_percent: 100,
                 is_charging: false,
@@ -752,6 +758,8 @@ impl BridgeRuntime {
             if let Some(cmd) = g.session.on_telemetry_tick(thermal, rtt_us, loss_ppm) {
                 enqueue_session_commands(&mut g, vec![cmd], self.mono_us());
             }
+        } else if let Payload::CapabilitiesReport(caps) = payload {
+            g.peer_lenses = caps.lenses;
         } else if let Payload::ClockPong(pong) = payload {
             let now_ns = self.mono_ns();
             let turnaround = pong
@@ -769,6 +777,71 @@ impl BridgeRuntime {
                 ((g.rtt_us as u64 * 7 + rtt_us as u64) / 8) as u32
             };
         }
+    }
+
+    /// Android: stores this phone's lens list and sends it to the Mac if connected.
+    pub(crate) fn report_android_capabilities(
+        &self,
+        manufacturer: String,
+        model: String,
+        android_sdk_int: u32,
+        lenses: Vec<crate::api::FfiLensCapability>,
+    ) {
+        let report = CapabilitiesReport {
+            manufacturer,
+            model,
+            android_sdk_int,
+            supports_hevc_hw: true,
+            supports_avc_hw: true,
+            lenses: lenses
+                .into_iter()
+                .map(|l| LensCapability {
+                    lens_id: l.lens_id,
+                    label: l.label,
+                    facing: 0,
+                    min_zoom_ratio: l.zoom_ratio,
+                    max_zoom_ratio: l.zoom_ratio,
+                    focal_length_mm: 0.0,
+                    is_logical_multi_camera: false,
+                    supports_60fps: l.supports_60fps,
+                    supports_4k: false,
+                    default_zoom_ratio: l.zoom_ratio,
+                    is_ultra_wide: l.is_ultra_wide,
+                    is_telephoto: l.is_telephoto,
+                })
+                .collect(),
+        };
+        let connected = self.sender_media.lock().expect("sender media mutex").is_some();
+        let now_us = self.mono_us();
+        let mut g = self.inner.lock().expect("runtime mutex");
+        g.local_capabilities = Some(report.clone());
+        if connected {
+            let seq = next_seq(&mut g);
+            g.control_tx_queue.push_back(ControlEnvelope {
+                seq,
+                sent_mono_us: now_us,
+                payload: Some(Payload::CapabilitiesReport(report)),
+            });
+        }
+    }
+
+    /// macOS: lenses the connected phone reported.
+    pub(crate) fn peer_lens_capabilities(&self) -> Vec<crate::api::FfiLensCapability> {
+        let g = self.inner.lock().expect("runtime mutex");
+        g.peer_lenses
+            .iter()
+            .map(|l| {
+                let zoom = if l.default_zoom_ratio > 0.0 { l.default_zoom_ratio } else { 1.0 };
+                crate::api::FfiLensCapability {
+                    lens_id: l.lens_id.clone(),
+                    label: l.label.clone(),
+                    zoom_ratio: zoom,
+                    is_ultra_wide: l.is_ultra_wide,
+                    is_telephoto: l.is_telephoto,
+                    supports_60fps: l.supports_60fps,
+                }
+            })
+            .collect()
     }
 
     /// Records the receiver's raw network loss for the last report interval.
@@ -1132,6 +1205,14 @@ impl BridgeRuntime {
             g.paired_peer_name = Some(host_name.clone());
             g.paired_peer_pub = Some(host_static_public);
             g.control_tx_queue.clear();
+            if let Some(caps) = g.local_capabilities.clone() {
+                let seq = next_seq(&mut g);
+                g.control_tx_queue.push_back(ControlEnvelope {
+                    seq,
+                    sent_mono_us: self.mono_us(),
+                    payload: Some(Payload::CapabilitiesReport(caps)),
+                });
+            }
             g.session.on_client_connected(host_name, observed_transport);
             conn_gen
         };
@@ -2562,5 +2643,46 @@ mod tests {
         assert!(phone.inner.lock().unwrap().control_tx_queue.is_empty());
         // The Mac still learns the phone's lens from telemetry.
         assert_eq!(mac.snapshot_status().active_lens_id, "2");
+    }
+
+    #[test]
+    fn mac_learns_the_phones_real_lenses_on_connect_and_reconnect() {
+        use crate::api::FfiLensCapability;
+        let (mac, phone) = paired_pair("Lenses");
+        // Reported before connecting (at app start): delivered when the session comes up.
+        let redmi = vec![
+            FfiLensCapability {
+                lens_id: "2".into(),
+                label: "0.6x".into(),
+                zoom_ratio: 1.0,
+                is_ultra_wide: true,
+                is_telephoto: false,
+                supports_60fps: false,
+            },
+            FfiLensCapability {
+                lens_id: "0".into(),
+                label: "1x".into(),
+                zoom_ratio: 1.0,
+                is_ultra_wide: false,
+                is_telephoto: false,
+                supports_60fps: true,
+            },
+        ];
+        phone.report_android_capabilities("Xiaomi".into(), "Redmi Note 13".into(), 34, redmi.clone());
+        pair(&mac, &phone);
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(mac.peer_lens_capabilities(), redmi);
+
+        // After a reconnect the Mac is told again (it may have restarted meanwhile).
+        mac.inner.lock().unwrap().peer_lenses.clear();
+        let mac_pub = mac.inner.lock().unwrap().identity.public_key_b64();
+        let port = mac.inner.lock().unwrap().control_port;
+        phone.disconnect_peer();
+        thread::sleep(Duration::from_millis(100));
+        phone
+            .connect_paired_host("127.0.0.1".into(), port, mac_pub, "Phone".into())
+            .unwrap();
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(mac.peer_lens_capabilities()[0].lens_id, "2");
     }
 }

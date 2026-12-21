@@ -43,6 +43,19 @@ pub struct FfiPairingResult {
     pub host_name: String,
 }
 
+/// One selectable camera lens, as the phone enumerated it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FfiLensCapability {
+    /// Camera2 camera ID to open (a standalone ultra-wide may be e.g. `"2"`).
+    pub lens_id: String,
+    pub label: String,
+    /// `CONTROL_ZOOM_RATIO` to apply when selected.
+    pub zoom_ratio: f32,
+    pub is_ultra_wide: bool,
+    pub is_telephoto: bool,
+    pub supports_60fps: bool,
+}
+
 /// Discovered USB, ADB, BLE, or Bonjour/mDNS peer summary.
 #[derive(Debug, Clone)]
 pub struct FfiDiscoveredPeer {
@@ -228,6 +241,24 @@ pub fn report_android_thermal_and_battery(
     thermal_level: u32,
 ) {
     global_runtime().report_thermal_and_battery(battery_percent, is_charging, thermal_level);
+}
+
+/// Android: publishes the phone's real lenses to the Mac (sent now if connected, and again on
+/// every reconnect).
+#[frb(sync)]
+pub fn report_android_capabilities(
+    manufacturer: String,
+    model: String,
+    android_sdk_int: u32,
+    lenses: Vec<FfiLensCapability>,
+) {
+    global_runtime().report_android_capabilities(manufacturer, model, android_sdk_int, lenses);
+}
+
+/// macOS: the lenses the connected phone reported (empty until it does).
+#[frb(sync)]
+pub fn get_peer_lens_capabilities() -> Vec<FfiLensCapability> {
+    global_runtime().peer_lens_capabilities()
 }
 
 /// Drains queued camera/encoder hardware commands on Android.

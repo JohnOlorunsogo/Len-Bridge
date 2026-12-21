@@ -157,6 +157,11 @@ message LensCapability {
   bool is_logical_multi_camera = 7;
   bool supports_60fps = 8;
   bool supports_4k = 9;
+  // CONTROL_ZOOM_RATIO to apply when this lens is selected (e.g. 0.5 for an ultra-wide
+  // reached through the logical camera, 1.0 for a standalone physical camera).
+  float default_zoom_ratio = 10;
+  bool is_ultra_wide = 11;
+  bool is_telephoto = 12;
 }
 
 message CapabilitiesReport {

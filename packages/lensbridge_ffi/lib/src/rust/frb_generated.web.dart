@@ -42,6 +42,9 @@ abstract class LensBridgeRustLibApiImplPlatform
   FfiIdentityBundle dco_decode_ffi_identity_bundle(dynamic raw);
 
   @protected
+  FfiLensCapability dco_decode_ffi_lens_capability(dynamic raw);
+
+  @protected
   FfiPairingResult dco_decode_ffi_pairing_result(dynamic raw);
 
   @protected
@@ -60,6 +63,9 @@ abstract class LensBridgeRustLibApiImplPlatform
 
   @protected
   List<FfiDiscoveredPeer> dco_decode_list_ffi_discovered_peer(dynamic raw);
+
+  @protected
+  List<FfiLensCapability> dco_decode_list_ffi_lens_capability(dynamic raw);
 
   @protected
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
@@ -110,6 +116,11 @@ abstract class LensBridgeRustLibApiImplPlatform
   );
 
   @protected
+  FfiLensCapability sse_decode_ffi_lens_capability(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   FfiPairingResult sse_decode_ffi_pairing_result(SseDeserializer deserializer);
 
   @protected
@@ -130,6 +141,11 @@ abstract class LensBridgeRustLibApiImplPlatform
 
   @protected
   List<FfiDiscoveredPeer> sse_decode_list_ffi_discovered_peer(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<FfiLensCapability> sse_decode_list_ffi_lens_capability(
     SseDeserializer deserializer,
   );
 
@@ -188,6 +204,12 @@ abstract class LensBridgeRustLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_ffi_lens_capability(
+    FfiLensCapability self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_ffi_pairing_result(
     FfiPairingResult self,
     SseSerializer serializer,
@@ -217,6 +239,12 @@ abstract class LensBridgeRustLibApiImplPlatform
   @protected
   void sse_encode_list_ffi_discovered_peer(
     List<FfiDiscoveredPeer> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_ffi_lens_capability(
+    List<FfiLensCapability> self,
     SseSerializer serializer,
   );
 
