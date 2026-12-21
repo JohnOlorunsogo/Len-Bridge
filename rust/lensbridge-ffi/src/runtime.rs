@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -109,7 +109,21 @@ pub(crate) struct BridgeRuntime {
     listeners_running: AtomicBool,
     inner: Mutex<RuntimeInner>,
     sender_media: Mutex<Option<ActiveSenderMedia>>,
+    /// Idle time after which the control writer sends a keepalive (`ClockPing` on macOS,
+    /// `DeviceTelemetry` on Android).
+    heartbeat_interval_ms: AtomicU64,
+    /// A control link with no inbound bytes for this long is treated as dead, even if TCP has
+    /// not noticed (Wi-Fi drop, Mac asleep or quit without FIN): Android stops streaming UDP.
+    liveness_timeout_ms: AtomicU64,
+    /// Test hook: stop sending keepalives to simulate a peer that went silent.
+    #[cfg(test)]
+    suppress_heartbeats: AtomicBool,
 }
+
+/// Default keepalive interval for an idle control link.
+const CONTROL_HEARTBEAT_INTERVAL_MS: u64 = 1_000;
+/// Default silence after which a control link is considered dead.
+const CONTROL_LIVENESS_TIMEOUT_MS: u64 = 5_000;
 
 impl BridgeRuntime {
     fn new() -> Self {
@@ -152,6 +166,29 @@ impl BridgeRuntime {
                 mdns_agent: None,
             }),
             sender_media: Mutex::new(None),
+            heartbeat_interval_ms: AtomicU64::new(CONTROL_HEARTBEAT_INTERVAL_MS),
+            liveness_timeout_ms: AtomicU64::new(CONTROL_LIVENESS_TIMEOUT_MS),
+            #[cfg(test)]
+            suppress_heartbeats: AtomicBool::new(false),
+        }
+    }
+
+    fn heartbeat_interval(&self) -> Duration {
+        Duration::from_millis(self.heartbeat_interval_ms.load(Ordering::Relaxed))
+    }
+
+    fn liveness_timeout(&self) -> Duration {
+        Duration::from_millis(self.liveness_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    fn heartbeats_suppressed(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.suppress_heartbeats.load(Ordering::Relaxed)
+        }
+        #[cfg(not(test))]
+        {
+            false
         }
     }
 
@@ -490,9 +527,10 @@ impl BridgeRuntime {
             .spawn(move || rt_writer.run_control_writer(writer_stream, my_gen))
             .map_err(|e| e.to_string())?;
 
-        // Reader: the timeout only bounds how long a superseded connection lingers.
+        // Reader: the read timeout bounds how long a superseded or silent connection lingers.
         let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
         let mut tmp = [0u8; 2048];
+        let mut last_rx = Instant::now();
         loop {
             {
                 let g = self.inner.lock().expect("runtime mutex");
@@ -500,9 +538,15 @@ impl BridgeRuntime {
                     break;
                 }
             }
+            // Android sends telemetry every second and answers every ClockPing; silence means
+            // the phone is gone even if TCP never saw a FIN.
+            if last_rx.elapsed() >= self.liveness_timeout() {
+                break;
+            }
             match stream.read(&mut tmp) {
                 Ok(0) => break,
                 Ok(n) => {
+                    last_rx = Instant::now();
                     rx_buf.extend_from_slice(&tmp[..n]);
                     while let Ok(Some(env)) = try_decode_framed_envelope(&mut rx_buf) {
                         self.handle_inbound_host_envelope(env);
@@ -523,19 +567,37 @@ impl BridgeRuntime {
     fn run_control_writer(&self, mut stream: TcpStream, my_gen: u64) {
         let mut g = self.inner.lock().expect("runtime mutex");
         let cv = Arc::clone(&g.control_tx_cv);
+        let mut last_sent = Instant::now();
+        let mut next_ping_id = 1u64;
         loop {
             if g.active_control_gen != my_gen {
                 break;
             }
-            if g.control_tx_queue.is_empty() {
+            let heartbeat_due =
+                last_sent.elapsed() >= self.heartbeat_interval() && !self.heartbeats_suppressed();
+            if g.control_tx_queue.is_empty() && !heartbeat_due {
                 g = cv
-                    .wait_timeout(g, Duration::from_millis(250))
+                    .wait_timeout(g, Duration::from_millis(100))
                     .expect("runtime mutex")
                     .0;
                 continue;
             }
-            let batch: Vec<ControlEnvelope> = g.control_tx_queue.drain(..).collect();
+            let mut batch: Vec<ControlEnvelope> = g.control_tx_queue.drain(..).collect();
+            if batch.is_empty() {
+                // Keepalive: lets Android detect a dead Mac, and its ClockPong carries RTT.
+                let seq = next_seq(&mut g);
+                batch.push(ControlEnvelope {
+                    seq,
+                    sent_mono_us: self.mono_us(),
+                    payload: Some(Payload::ClockPing(lensbridge_proto::ClockPing {
+                        ping_id: next_ping_id,
+                        mac_send_mono_ns: self.mono_ns(),
+                    })),
+                });
+                next_ping_id += 1;
+            }
             drop(g);
+            last_sent = Instant::now();
             let mut failed = false;
             for env in batch {
                 if let Ok(framed) = encode_framed_envelope(&env) {
@@ -956,6 +1018,7 @@ impl BridgeRuntime {
                 }
                 let mut tmp = [0u8; 2048];
                 let mut last_telemetry = Instant::now();
+                let mut last_rx = Instant::now();
                 loop {
                     {
                         let g = rt_clone.inner.lock().expect("runtime mutex");
@@ -963,8 +1026,15 @@ impl BridgeRuntime {
                             return;
                         }
                     }
+                    // The Mac pings after every idle second. Silence means it quit, slept or
+                    // lost Wi-Fi: stop streaming instead of blasting UDP at nobody.
+                    if last_rx.elapsed() >= rt_clone.liveness_timeout() {
+                        break;
+                    }
 
-                    if last_telemetry.elapsed() >= Duration::from_secs(1) {
+                    if last_telemetry.elapsed() >= rt_clone.heartbeat_interval()
+                        && !rt_clone.heartbeats_suppressed()
+                    {
                         last_telemetry = Instant::now();
                         let env = rt_clone.build_android_telemetry_envelope();
                         if let Ok(framed) = encode_framed_envelope(&env) {
@@ -977,9 +1047,27 @@ impl BridgeRuntime {
                     match stream.read(&mut tmp) {
                         Ok(0) => break,
                         Ok(n) => {
+                            last_rx = Instant::now();
                             rx_buf.extend_from_slice(&tmp[..n]);
+                            let mut write_failed = false;
                             while let Ok(Some(env)) = try_decode_framed_envelope(&mut rx_buf) {
+                                if let Some(Payload::ClockPing(ping)) = env.payload {
+                                    if rt_clone.heartbeats_suppressed() {
+                                        continue;
+                                    }
+                                    let pong = rt_clone.build_clock_pong(ping, last_rx);
+                                    if let Ok(framed) = encode_framed_envelope(&pong) {
+                                        if stream.write_all(&framed).is_err() {
+                                            write_failed = true;
+                                            break;
+                                        }
+                                    }
+                                    continue;
+                                }
                                 rt_clone.handle_inbound_android_command(env);
+                            }
+                            if write_failed {
+                                break;
                             }
                         }
                         Err(ref e)
@@ -993,6 +1081,24 @@ impl BridgeRuntime {
             .map_err(|e| e.to_string())?;
 
         Ok(())
+    }
+
+    /// Answers a Mac `ClockPing` with Android-side receive/send times (`received_at` is when
+    /// the bytes were read).
+    fn build_clock_pong(&self, ping: lensbridge_proto::ClockPing, received_at: Instant) -> ControlEnvelope {
+        let recv_ns = received_at.saturating_duration_since(self.started_at).as_nanos() as u64;
+        let mut g = self.inner.lock().expect("runtime mutex");
+        let seq = next_seq(&mut g);
+        ControlEnvelope {
+            seq,
+            sent_mono_us: self.mono_us(),
+            payload: Some(Payload::ClockPong(lensbridge_proto::ClockPong {
+                ping_id: ping.ping_id,
+                mac_send_mono_ns: ping.mac_send_mono_ns,
+                android_recv_mono_ns: recv_ns,
+                android_send_mono_ns: self.mono_ns(),
+            })),
+        }
     }
 
     fn build_android_telemetry_envelope(&self) -> ControlEnvelope {
@@ -1817,5 +1923,79 @@ mod tests {
             .push_android_encoded_video(&pps, 1, true, false, 0, false)
             .expect("send");
         assert!(sent >= 1);
+    }
+
+    fn paired_pair(tag: &str) -> (Arc<BridgeRuntime>, Arc<BridgeRuntime>) {
+        let mac = BridgeRuntime::new_for_test();
+        let android = BridgeRuntime::new_for_test();
+        mac.init_node(format!("{tag} Mac"), None, None, true).expect("init mac");
+        android
+            .init_node(format!("{tag} Phone"), None, None, false)
+            .expect("init phone");
+        mac.set_companion_preview_open(true);
+        (mac, android)
+    }
+
+    fn pair(mac: &Arc<BridgeRuntime>, android: &Arc<BridgeRuntime>) {
+        let ticket = mac.create_qr_ticket(vec!["127.0.0.1".into()]).expect("qr");
+        android
+            .pair_android_from_qr(ticket.qr_uri, "Phone".into())
+            .expect("pair");
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    fn is_streaming(rt: &BridgeRuntime) -> bool {
+        matches!(rt.snapshot_status().phase.as_str(), "streaming_usb" | "streaming_wifi")
+    }
+
+    #[test]
+    fn android_stops_streaming_when_the_mac_goes_silent() {
+        let (mac, android) = paired_pair("Silent-Mac");
+        android.liveness_timeout_ms.store(400, Ordering::Relaxed);
+        pair(&mac, &android);
+        assert!(is_streaming(&android));
+        assert!(android.sender_media.lock().unwrap().is_some());
+
+        // Mac stops pinging (quit, slept, or Wi-Fi dropped without a TCP FIN).
+        mac.suppress_heartbeats.store(true, Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(1_000));
+        assert!(!is_streaming(&android), "phase {}", android.snapshot_status().phase);
+        assert!(
+            android.sender_media.lock().unwrap().is_none(),
+            "UDP sender must be torn down"
+        );
+        assert!(
+            android
+                .drain_android_commands()
+                .iter()
+                .any(|c| c.command_type == "stop_stream"),
+            "camera must be told to stop"
+        );
+    }
+
+    #[test]
+    fn mac_drops_the_link_when_the_phone_goes_silent() {
+        let (mac, android) = paired_pair("Silent-Phone");
+        mac.liveness_timeout_ms.store(400, Ordering::Relaxed);
+        pair(&mac, &android);
+        assert!(is_streaming(&mac));
+
+        android.suppress_heartbeats.store(true, Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(1_000));
+        assert!(!is_streaming(&mac), "phase {}", mac.snapshot_status().phase);
+    }
+
+    #[test]
+    fn idle_link_stays_up_on_heartbeats_alone() {
+        let (mac, android) = paired_pair("Idle");
+        for rt in [&mac, &android] {
+            rt.heartbeat_interval_ms.store(100, Ordering::Relaxed);
+            rt.liveness_timeout_ms.store(400, Ordering::Relaxed);
+        }
+        pair(&mac, &android);
+        // No camera controls, no video: only ClockPing / ClockPong / telemetry flow.
+        thread::sleep(Duration::from_millis(1_200));
+        assert!(is_streaming(&mac), "mac phase {}", mac.snapshot_status().phase);
+        assert!(is_streaming(&android), "phone phase {}", android.snapshot_status().phase);
     }
 }
