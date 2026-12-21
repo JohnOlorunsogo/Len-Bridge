@@ -1131,13 +1131,15 @@ impl BridgeRuntime {
             let conn_gen = g.active_control_gen;
             g.paired_peer_name = Some(host_name.clone());
             g.paired_peer_pub = Some(host_static_public);
+            g.control_tx_queue.clear();
             g.session.on_client_connected(host_name, observed_transport);
             conn_gen
         };
 
-        // Spawn Android control reader + periodic DeviceTelemetry keepalive thread.
+        // Spawn Android control reader + periodic DeviceTelemetry keepalive thread. The short
+        // read timeout bounds how long a queued envelope waits to be sent.
         let rt_clone = Arc::clone(self);
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
         thread::Builder::new()
             .name("lensbridge-phone-ctrl".into())
             .spawn(move || {
@@ -1161,6 +1163,25 @@ impl BridgeRuntime {
                     // The Mac pings after every idle second. Silence means it quit, slept or
                     // lost Wi-Fi: stop streaming instead of blasting UDP at nobody.
                     if last_rx.elapsed() >= rt_clone.liveness_timeout() {
+                        break;
+                    }
+
+                    // Send whatever the phone queued for the Mac (e.g. CapabilitiesReport).
+                    let queued: Vec<ControlEnvelope> = {
+                        let mut g = rt_clone.inner.lock().expect("runtime mutex");
+                        g.control_tx_queue.drain(..).collect()
+                    };
+                    let mut queued_ok = true;
+                    for env in &queued {
+                        let written = seal_envelope(&cipher, env).and_then(|framed| {
+                            stream.write_all(&framed).map_err(|e| e.to_string())
+                        });
+                        if written.is_err() {
+                            queued_ok = false;
+                            break;
+                        }
+                    }
+                    if !queued_ok {
                         break;
                     }
 
@@ -1711,6 +1732,11 @@ impl BridgeRuntime {
             Payload::SetDeskView(d) => g.desk_view_enabled = d.enabled,
             Payload::SetOledBlackout(b) => g.oled_blackout_enabled = b.enabled,
             _ => {}
+        }
+        // On Android these calls only mirror the phone's own camera state, which reaches the
+        // Mac in DeviceTelemetry; queuing them too would grow the queue forever.
+        if !self.listeners_running.load(Ordering::Relaxed) {
+            return;
         }
         let seq = next_seq(&mut g);
         push_control(
@@ -2519,5 +2545,22 @@ mod tests {
             audio_wait < Duration::from_millis(40),
             "audio waited {audio_wait:?} behind keyframe pacing"
         );
+    }
+
+    #[test]
+    fn phone_camera_controls_never_pile_up_in_the_control_queue() {
+        let (mac, phone) = paired_pair("Queue");
+        for rt in [&mac, &phone] {
+            rt.heartbeat_interval_ms.store(50, Ordering::Relaxed);
+        }
+        pair(&mac, &phone);
+        for i in 0..1_000 {
+            phone.enqueue_camera_control(make_set_zoom_payload(1.0 + i as f32 / 1_000.0));
+        }
+        phone.enqueue_camera_control(make_set_lens_payload("2".into(), 0.5));
+        thread::sleep(Duration::from_millis(200));
+        assert!(phone.inner.lock().unwrap().control_tx_queue.is_empty());
+        // The Mac still learns the phone's lens from telemetry.
+        assert_eq!(mac.snapshot_status().active_lens_id, "2");
     }
 }
