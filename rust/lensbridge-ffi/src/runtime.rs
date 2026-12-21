@@ -1,6 +1,6 @@
 //! Live multi-threaded Rust control & media runtime powering both macOS Host and Android Companion.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -71,6 +71,10 @@ struct RuntimeInner {
     active_qr_psk: Option<[u8; 32]>,
     paired_peer_name: Option<String>,
     paired_peer_pub: Option<[u8; 32]>,
+    /// macOS: phone static keys allowed to reconnect with `Noise_IK`. QR pairing (which proves
+    /// possession of the on-screen PSK) adds to it. `None` = not configured by the app yet:
+    /// the first IK peer is trusted and pinned (migration for Macs paired before pinning).
+    trusted_peer_keys: Option<BTreeSet<[u8; 32]>>,
     session: ContinuitySessionMachine,
     battery_percent: u32,
     is_charging: bool,
@@ -141,6 +145,7 @@ impl BridgeRuntime {
                 active_qr_psk: None,
                 paired_peer_name: None,
                 paired_peer_pub: None,
+                trusted_peer_keys: None,
                 session: ContinuitySessionMachine::new(),
                 battery_percent: 100,
                 is_charging: false,
@@ -449,6 +454,26 @@ impl BridgeRuntime {
             let seed_vec = hs
                 .read_ik_initial_or_signal_fallback(&pair_init.noise_handshake_msg)
                 .map_err(|e| e.to_string())?;
+            // IK lets any initiator present any static key: only phones paired by QR (or
+            // pinned on first use during migration) may reconnect. No reply on rejection.
+            let phone_key = hs
+                .remote_static()
+                .ok_or_else(|| "IK hello without a static key".to_string())?;
+            {
+                let mut g = self.inner.lock().expect("runtime mutex");
+                match g.trusted_peer_keys.as_mut() {
+                    Some(trusted) if !trusted.contains(&phone_key) => {
+                        return Err(format!(
+                            "rejected IK reconnect from unpaired phone key {}",
+                            URL_SAFE_NO_PAD.encode(phone_key)
+                        ));
+                    }
+                    Some(_) => {}
+                    None => {
+                        g.trusted_peer_keys = Some(BTreeSet::from([phone_key]));
+                    }
+                }
+            }
             if seed_vec.len() != 32 {
                 return Err("invalid 32-byte media_seed in IK hello".into());
             }
@@ -519,6 +544,9 @@ impl BridgeRuntime {
             g.paired_peer_pub = Some(completed.remote_static_public);
             if is_xxpsk3_pairing {
                 g.active_qr_psk = None;
+                g.trusted_peer_keys
+                    .get_or_insert_with(BTreeSet::new)
+                    .insert(completed.remote_static_public);
             }
             g.session.set_paired_device(&pair_init.device_id);
             g.session.set_observed_transport(observed_transport);
@@ -1189,6 +1217,24 @@ impl BridgeRuntime {
         if g.active_control_gen == conn_gen {
             g.active_control_gen = g.active_control_gen.wrapping_add(1);
         }
+    }
+
+    /// macOS: replaces the phone keys allowed to reconnect with `Noise_IK` (base64url).
+    pub(crate) fn set_trusted_peer_keys(&self, keys_b64: Vec<String>) -> Result<(), String> {
+        let mut set = BTreeSet::new();
+        for k in keys_b64 {
+            set.insert(decode_exact_32(&k).map_err(|e| e.to_string())?);
+        }
+        self.inner.lock().expect("runtime mutex").trusted_peer_keys = Some(set);
+        Ok(())
+    }
+
+    /// macOS: current trusted phone keys (base64url), or `None` if never configured.
+    pub(crate) fn trusted_peer_keys(&self) -> Option<Vec<String>> {
+        let g = self.inner.lock().expect("runtime mutex");
+        g.trusted_peer_keys
+            .as_ref()
+            .map(|s| s.iter().map(|k| URL_SAFE_NO_PAD.encode(k)).collect())
     }
 
     fn record_video_frame_for_fps(&self) {
@@ -2087,5 +2133,56 @@ mod tests {
         // Well under the 5 s liveness timeout: the socket itself was closed.
         thread::sleep(Duration::from_millis(600));
         assert!(!is_streaming(&mac), "mac phase {}", mac.snapshot_status().phase);
+    }
+
+    #[test]
+    fn mac_rejects_ik_reconnect_from_a_phone_it_never_paired() {
+        let (mac, phone) = paired_pair("Pinning");
+        pair(&mac, &phone);
+        let trusted = mac.trusted_peer_keys().expect("QR pairing pins the phone");
+        assert_eq!(trusted.len(), 1);
+        let mac_pub = mac.inner.lock().unwrap().identity.public_key_b64();
+        let port = mac.inner.lock().unwrap().control_port;
+
+        // The paired phone may reconnect with IK.
+        phone.disconnect_peer();
+        thread::sleep(Duration::from_millis(100));
+        phone
+            .connect_paired_host("127.0.0.1".into(), port, mac_pub.clone(), "Phone".into())
+            .expect("paired phone reconnects");
+        phone.disconnect_peer();
+        thread::sleep(Duration::from_millis(100));
+
+        // A stranger that learned the Mac's public key (e.g. from an old QR) may not.
+        let stranger = BridgeRuntime::new_for_test();
+        stranger.init_node("Stranger".into(), None, None, false).unwrap();
+        let err = stranger
+            .connect_paired_host("127.0.0.1".into(), port, mac_pub, "Stranger".into())
+            .expect_err("unpaired key must be rejected");
+        assert!(!err.is_empty());
+        assert!(stranger.sender_media.lock().unwrap().is_none());
+        assert_eq!(mac.trusted_peer_keys().unwrap(), trusted, "stranger not pinned");
+    }
+
+    #[test]
+    fn unconfigured_mac_pins_the_first_ik_phone_only() {
+        let (mac, phone) = paired_pair("Tofu");
+        pair(&mac, &phone);
+        // Simulate a Mac upgraded from a build without pinning: app never configured keys.
+        mac.inner.lock().unwrap().trusted_peer_keys = None;
+        let mac_pub = mac.inner.lock().unwrap().identity.public_key_b64();
+        let port = mac.inner.lock().unwrap().control_port;
+        phone.disconnect_peer();
+        thread::sleep(Duration::from_millis(100));
+        phone
+            .connect_paired_host("127.0.0.1".into(), port, mac_pub.clone(), "Phone".into())
+            .expect("existing pairing keeps working after upgrade");
+        assert_eq!(mac.trusted_peer_keys().unwrap().len(), 1);
+
+        let stranger = BridgeRuntime::new_for_test();
+        stranger.init_node("Stranger".into(), None, None, false).unwrap();
+        assert!(stranger
+            .connect_paired_host("127.0.0.1".into(), port, mac_pub, "Stranger".into())
+            .is_err());
     }
 }

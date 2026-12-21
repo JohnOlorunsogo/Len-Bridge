@@ -122,10 +122,14 @@ class MacStudioController extends Notifier<MacStudioState> {
   static final Logger _log = Logger('MacStudioController');
   static const String _keyPriv = 'lensbridge_mac_x25519_priv_v1';
   static const String _keyPub = 'lensbridge_mac_x25519_pub_v1';
+  static const String _keyTrustedPhones = 'lensbridge_mac_trusted_phones_v1';
   static const String _prefEffects = 'lensbridge_mac_effects_v1';
 
   Timer? _pollTimer;
   StreamSubscription<String>? _extSub;
+
+  /// Trusted phone keys last written to the vault (JSON list), to save only on change.
+  String? _savedTrustedPhonesJson;
 
   @override
   MacStudioState build() {
@@ -158,6 +162,10 @@ class MacStudioController extends Notifier<MacStudioState> {
     );
     await vault.writeSecret(_keyPriv, identity.privateKeyB64);
     await vault.writeSecret(_keyPub, identity.publicKeyB64);
+    await _restoreTrustedPhones(
+      vault: vault,
+      freshIdentity: savedPriv == null || savedPub == null,
+    );
 
     final savedEffects = await _loadPersistedEffects();
     await native.updateContinuityEffects(savedEffects);
@@ -198,6 +206,42 @@ class MacStudioController extends Notifier<MacStudioState> {
       );
     }
     _log.info('LensBridge macOS Studio initialized (${identity.controlPort})');
+  }
+
+  /// Hands Rust the phones allowed to reconnect with Noise_IK. A fresh identity
+  /// starts with none (only QR pairing adds phones). A Mac upgraded from a build
+  /// without pinning has no saved list: Rust then pins the first phone that
+  /// reconnects, so existing pairings keep working.
+  Future<void> _restoreTrustedPhones({
+    required SecureKeyVault vault,
+    required bool freshIdentity,
+  }) async {
+    final bridge = ref.read(bridgeClientProvider);
+    final raw = await vault.readSecret(_keyTrustedPhones);
+    if (raw != null) {
+      try {
+        final keys = (jsonDecode(raw) as List<Object?>).whereType<String>();
+        bridge.setTrustedPeerKeys(keys.toList());
+        _savedTrustedPhonesJson = raw;
+        return;
+      } on Object catch (e) {
+        _log.warning('Corrupt trusted phone list; requiring re-pairing: $e');
+      }
+    }
+    if (raw != null || freshIdentity) {
+      bridge.setTrustedPeerKeys(const <String>[]);
+    }
+    await _persistTrustedPhones();
+  }
+
+  /// Saves Rust's trusted phone list when pairing (or migration) changed it.
+  Future<void> _persistTrustedPhones() async {
+    final keys = ref.read(bridgeClientProvider).getTrustedPeerKeys();
+    if (keys == null) return;
+    final encoded = jsonEncode(keys);
+    if (encoded == _savedTrustedPhonesJson) return;
+    _savedTrustedPhonesJson = encoded;
+    await ref.read(secureKeyVaultProvider).writeSecret(_keyTrustedPhones, encoded);
   }
 
   String _resolveLocalHostName() {
@@ -252,6 +296,8 @@ class MacStudioController extends Notifier<MacStudioState> {
       state = state.copyWith(telemetry: snap);
       unawaited(_syncMenuBarSummary(snap));
     }
+    // Cheap compare; writes only after a QR pairing (or migration) adds a phone.
+    unawaited(_persistTrustedPhones());
     if (snap.phase.isStreaming && state.previewTextureId <= 0) {
       unawaited(_ensurePreviewTextureId());
     }

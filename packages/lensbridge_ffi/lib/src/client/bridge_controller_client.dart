@@ -217,6 +217,13 @@ abstract interface class BridgeControllerClient {
     required List<String> candidateIps,
     required bool mounted,
   });
+
+  /// macOS: sets the phone static keys allowed to reconnect with Noise_IK.
+  void setTrustedPeerKeys(List<String> keysB64);
+
+  /// macOS: trusted phone keys to persist (QR pairing adds to them), or `null`
+  /// if [setTrustedPeerKeys] was never called.
+  List<String>? getTrustedPeerKeys();
 }
 
 /// Production [BridgeControllerClient] backed by `lensbridge-ffi` via FRB v2.13.
@@ -429,6 +436,13 @@ class RustBridgeControllerClient implements BridgeControllerClient {
     candidateIps: candidateIps,
     mounted: mounted,
   );
+
+  @override
+  void setTrustedPeerKeys(List<String> keysB64) =>
+      rust_api.setTrustedPeerKeys(keysB64: keysB64);
+
+  @override
+  List<String>? getTrustedPeerKeys() => rust_api.getTrustedPeerKeys();
 }
 
 /// Deterministic in-memory [BridgeControllerClient] for fast widget & WCAG tests.
@@ -595,4 +609,13 @@ class FakeBridgeControllerClient implements BridgeControllerClient {
     required bool mounted,
   }) =>
       Uint8List.fromList(const <int>[0x7B, 0x22, 0x76, 0x22, 0x3A, 0x31, 0x7D]);
+
+  List<String>? _trustedPeerKeys;
+
+  @override
+  void setTrustedPeerKeys(List<String> keysB64) =>
+      _trustedPeerKeys = List<String>.of(keysB64);
+
+  @override
+  List<String>? getTrustedPeerKeys() => _trustedPeerKeys;
 }

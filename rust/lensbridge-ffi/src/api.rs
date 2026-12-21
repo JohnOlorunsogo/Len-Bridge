@@ -127,6 +127,20 @@ pub fn connect_paired_host(
     global_runtime().connect_paired_host(host_ip, control_port, host_pub_b64, android_device_name)
 }
 
+/// macOS: sets the phone static keys (base64url) allowed to reconnect with `Noise_IK`.
+/// Call once at startup with the persisted list (an empty list on a fresh install).
+#[frb(sync)]
+pub fn set_trusted_peer_keys(keys_b64: Vec<String>) -> Result<(), String> {
+    global_runtime().set_trusted_peer_keys(keys_b64)
+}
+
+/// macOS: the trusted phone keys to persist (QR pairing adds to them), or `None` if
+/// [`set_trusted_peer_keys`] was never called.
+#[frb(sync)]
+pub fn get_trusted_peer_keys() -> Option<Vec<String>> {
+    global_runtime().trusted_peer_keys()
+}
+
 /// Returns a synchronous snapshot of current Continuity session state and telemetry.
 #[frb(sync)]
 pub fn get_session_status() -> FfiSessionStatus {

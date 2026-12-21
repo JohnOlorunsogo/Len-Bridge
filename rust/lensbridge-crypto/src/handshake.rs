@@ -193,6 +193,18 @@ impl NoiseControlHandshake {
     }
 
     /// Returns `true` once all handshake messages have been exchanged.
+    /// The peer's static public key, once a handshake message carrying it has been read
+    /// (after message 1 for an `IK` responder).
+    pub fn remote_static(&self) -> Option<[u8; 32]> {
+        let slice = self.state.get_remote_static()?;
+        let mut key = [0u8; 32];
+        if slice.len() != 32 {
+            return None;
+        }
+        key.copy_from_slice(slice);
+        Some(key)
+    }
+
     pub fn is_finished(&self) -> bool {
         self.state.is_handshake_finished()
     }

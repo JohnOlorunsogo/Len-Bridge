@@ -56,6 +56,16 @@ Future<String> connectPairedHost({
   androidDeviceName: androidDeviceName,
 );
 
+/// macOS: sets the phone static keys (base64url) allowed to reconnect with `Noise_IK`.
+/// Call once at startup with the persisted list (an empty list on a fresh install).
+void setTrustedPeerKeys({required List<String> keysB64}) =>
+    LensBridgeRustLib.instance.api.crateApiSetTrustedPeerKeys(keysB64: keysB64);
+
+/// macOS: the trusted phone keys to persist (QR pairing adds to them), or `None` if
+/// [`set_trusted_peer_keys`] was never called.
+List<String>? getTrustedPeerKeys() =>
+    LensBridgeRustLib.instance.api.crateApiGetTrustedPeerKeys();
+
 /// Returns a synchronous snapshot of current Continuity session state and telemetry.
 FfiSessionStatus getSessionStatus() =>
     LensBridgeRustLib.instance.api.crateApiGetSessionStatus();

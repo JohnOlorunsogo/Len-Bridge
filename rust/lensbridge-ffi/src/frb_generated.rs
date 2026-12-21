@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
                     default_rust_auto_opaque = RustAutoOpaqueMoi,
                 );
                 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-                pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1697766414;
+                pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1053007726;
             
 
 // Section: executor
@@ -92,6 +92,14 @@ let api_android_device_name = <String>::sse_decode(&mut deserializer);deserializ
             deserializer.end();
                 transform_result_sse::<_, ()>((move || {
                      let output_ok = Ok::<_, ()>(crate::api::get_session_status())?;   std::result::Result::Ok(output_ok)
+                })()) })
+            }fn wire__crate__api__get_trusted_peer_keys_impl(ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,rust_vec_len_: i32,data_len_: i32) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+                FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec,_>(flutter_rust_bridge::for_generated::TaskInfo{ debug_name: "get_trusted_peer_keys", port: None, mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync }, move || {
+            let message = unsafe { flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(ptr_, rust_vec_len_, data_len_) };
+            let mut deserializer = flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+                transform_result_sse::<_, ()>((move || {
+                     let output_ok = Ok::<_, ()>(crate::api::get_trusted_peer_keys())?;   std::result::Result::Ok(output_ok)
                 })()) })
             }fn wire__crate__api__init_bridge_node_impl(port_: flutter_rust_bridge::for_generated::MessagePort,ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,rust_vec_len_: i32,data_len_: i32)  {
                 FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec,_,_>(flutter_rust_bridge::for_generated::TaskInfo{ debug_name: "init_bridge_node", port: Some(port_), mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal }, move || {
@@ -207,6 +215,14 @@ let api_tilt_deg = <f32>::sse_decode(&mut deserializer);deserializer.end();
             let api_enabled = <bool>::sse_decode(&mut deserializer);deserializer.end();
                 transform_result_sse::<_, ()>((move || {
                      let output_ok = Ok::<_, ()>({ crate::api::set_torch_enabled(api_enabled); })?;   std::result::Result::Ok(output_ok)
+                })()) })
+            }fn wire__crate__api__set_trusted_peer_keys_impl(ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,rust_vec_len_: i32,data_len_: i32) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+                FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec,_>(flutter_rust_bridge::for_generated::TaskInfo{ debug_name: "set_trusted_peer_keys", port: None, mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync }, move || {
+            let message = unsafe { flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(ptr_, rust_vec_len_, data_len_) };
+            let mut deserializer = flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_keys_b64 = <Vec<String>>::sse_decode(&mut deserializer);deserializer.end();
+                transform_result_sse::<_, String>((move || {
+                     let output_ok = crate::api::set_trusted_peer_keys(api_keys_b64)?;   std::result::Result::Ok(output_ok)
                 })()) })
             }
 
@@ -340,6 +356,15 @@ return crate::api::FfiSessionStatus{phase: var_phase, paired_device_name: var_pa
             }}
                 }
                 
+                impl SseDecode for Option<Vec<String>> {
+                    // Codec=Sse (Serialization based), see doc to use other codecs
+                    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {if (<bool>::sse_decode(deserializer)) {
+                return Some(<Vec<String>>::sse_decode(deserializer));
+            } else {
+                return None;
+            }}
+                }
+                
                 impl SseDecode for u16 {
                     // Codec=Sse (Serialization based), see doc to use other codecs
                     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {deserializer.cursor.read_u16::<NativeEndian>().unwrap()}
@@ -379,9 +404,9 @@ return crate::api::FfiSessionStatus{phase: var_phase, paired_device_name: var_pa
                     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
                     match func_id {
                         2 => wire__crate__api__connect_paired_host_impl(port, ptr, rust_vec_len, data_len),
-6 => wire__crate__api__init_bridge_node_impl(port, ptr, rust_vec_len, data_len),
-8 => wire__crate__api__pair_android_from_qr_impl(port, ptr, rust_vec_len, data_len),
-11 => wire__crate__api__scan_usb_and_adb_devices_impl(port, ptr, rust_vec_len, data_len),
+7 => wire__crate__api__init_bridge_node_impl(port, ptr, rust_vec_len, data_len),
+9 => wire__crate__api__pair_android_from_qr_impl(port, ptr, rust_vec_len, data_len),
+12 => wire__crate__api__scan_usb_and_adb_devices_impl(port, ptr, rust_vec_len, data_len),
                         _ => unreachable!(),
                     }
                 }
@@ -398,16 +423,18 @@ return crate::api::FfiSessionStatus{phase: var_phase, paired_device_name: var_pa
 3 => wire__crate__api__create_qr_pairing_ticket_impl(ptr, rust_vec_len, data_len),
 4 => wire__crate__api__drain_android_hardware_commands_impl(ptr, rust_vec_len, data_len),
 5 => wire__crate__api__get_session_status_impl(ptr, rust_vec_len, data_len),
-7 => wire__crate__api__lensbridge_health_check_impl(ptr, rust_vec_len, data_len),
-9 => wire__crate__api__report_android_stationary_mount_impl(ptr, rust_vec_len, data_len),
-10 => wire__crate__api__report_android_thermal_and_battery_impl(ptr, rust_vec_len, data_len),
-12 => wire__crate__api__set_camera_lens_impl(ptr, rust_vec_len, data_len),
-13 => wire__crate__api__set_camera_zoom_ratio_impl(ptr, rust_vec_len, data_len),
-14 => wire__crate__api__set_companion_preview_open_impl(ptr, rust_vec_len, data_len),
-15 => wire__crate__api__set_desk_view_enabled_impl(ptr, rust_vec_len, data_len),
-16 => wire__crate__api__set_exposure_ev_impl(ptr, rust_vec_len, data_len),
-17 => wire__crate__api__set_oled_blackout_enabled_impl(ptr, rust_vec_len, data_len),
-18 => wire__crate__api__set_torch_enabled_impl(ptr, rust_vec_len, data_len),
+6 => wire__crate__api__get_trusted_peer_keys_impl(ptr, rust_vec_len, data_len),
+8 => wire__crate__api__lensbridge_health_check_impl(ptr, rust_vec_len, data_len),
+10 => wire__crate__api__report_android_stationary_mount_impl(ptr, rust_vec_len, data_len),
+11 => wire__crate__api__report_android_thermal_and_battery_impl(ptr, rust_vec_len, data_len),
+13 => wire__crate__api__set_camera_lens_impl(ptr, rust_vec_len, data_len),
+14 => wire__crate__api__set_camera_zoom_ratio_impl(ptr, rust_vec_len, data_len),
+15 => wire__crate__api__set_companion_preview_open_impl(ptr, rust_vec_len, data_len),
+16 => wire__crate__api__set_desk_view_enabled_impl(ptr, rust_vec_len, data_len),
+17 => wire__crate__api__set_exposure_ev_impl(ptr, rust_vec_len, data_len),
+18 => wire__crate__api__set_oled_blackout_enabled_impl(ptr, rust_vec_len, data_len),
+19 => wire__crate__api__set_torch_enabled_impl(ptr, rust_vec_len, data_len),
+20 => wire__crate__api__set_trusted_peer_keys_impl(ptr, rust_vec_len, data_len),
                         _ => unreachable!(),
                     }
                 }
@@ -635,6 +662,14 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::FfiSessionStatus> for crate::
                     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {<bool>::sse_encode(self.is_some(), serializer);
                 if let Some(value) = self {
                     <String>::sse_encode(value, serializer);
+                }}
+                }
+                
+                impl SseEncode for Option<Vec<String>> {
+                    // Codec=Sse (Serialization based), see doc to use other codecs
+                    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {<bool>::sse_encode(self.is_some(), serializer);
+                if let Some(value) = self {
+                    <Vec<String>>::sse_encode(value, serializer);
                 }}
                 }
                 

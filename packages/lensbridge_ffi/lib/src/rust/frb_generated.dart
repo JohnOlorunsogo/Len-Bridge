@@ -70,7 +70,7 @@ class LensBridgeRustLib
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -1697766414;
+  int get rustContentHash => -1053007726;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -101,6 +101,8 @@ abstract class LensBridgeRustLibApi extends BaseApi {
   List<FfiAndroidHardwareCommand> crateApiDrainAndroidHardwareCommands();
 
   FfiSessionStatus crateApiGetSessionStatus();
+
+  List<String>? crateApiGetTrustedPeerKeys();
 
   Future<FfiIdentityBundle> crateApiInitBridgeNode({
     required String deviceName,
@@ -145,6 +147,8 @@ abstract class LensBridgeRustLibApi extends BaseApi {
   void crateApiSetOledBlackoutEnabled({required bool enabled});
 
   void crateApiSetTorchEnabled({required bool enabled});
+
+  void crateApiSetTrustedPeerKeys({required List<String> keysB64});
 }
 
 class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
@@ -300,6 +304,28 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
       const TaskConstMeta(debugName: "get_session_status", argNames: []);
 
   @override
+  List<String>? crateApiGetTrustedPeerKeys() {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 6)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_opt_list_String,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiGetTrustedPeerKeysConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiGetTrustedPeerKeysConstMeta =>
+      const TaskConstMeta(debugName: "get_trusted_peer_keys", argNames: []);
+
+  @override
   Future<FfiIdentityBundle> crateApiInitBridgeNode({
     required String deviceName,
     String? persistedPrivB64,
@@ -317,7 +343,7 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 6,
+            funcId: 7,
             port: port_,
           );
         },
@@ -353,7 +379,7 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 7)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 8)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_String,
@@ -383,7 +409,7 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 8,
+            funcId: 9,
             port: port_,
           );
         },
@@ -410,7 +436,7 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_bool(mounted, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 9)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 10)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -442,7 +468,7 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
           sse_encode_u_32(batteryPercent, serializer);
           sse_encode_bool(isCharging, serializer);
           sse_encode_u_32(thermalLevel, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 10)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 11)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -470,7 +496,7 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 11,
+            funcId: 12,
             port: port_,
           );
         },
@@ -499,7 +525,7 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(lensId, serializer);
           sse_encode_f_32(zoomRatio, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 12)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 13)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -524,7 +550,7 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_f_32(zoomRatio, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 13)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 14)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -549,7 +575,7 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_bool(isOpen, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 14)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 15)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -579,7 +605,7 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_bool(enabled, serializer);
           sse_encode_f_32(tiltDeg, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 15)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 16)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -604,7 +630,7 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_f_32(evOffset, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 16)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 17)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -627,7 +653,7 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_bool(enabled, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 17)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 18)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -653,7 +679,7 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_bool(enabled, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 18)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 19)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -669,6 +695,31 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
   TaskConstMeta get kCrateApiSetTorchEnabledConstMeta => const TaskConstMeta(
     debugName: "set_torch_enabled",
     argNames: ["enabled"],
+  );
+
+  @override
+  void crateApiSetTrustedPeerKeys({required List<String> keysB64}) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_list_String(keysB64, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 20)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiSetTrustedPeerKeysConstMeta,
+        argValues: [keysB64],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSetTrustedPeerKeysConstMeta => const TaskConstMeta(
+    debugName: "set_trusted_peer_keys",
+    argNames: ["keysB64"],
   );
 
   @protected
@@ -818,6 +869,12 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
   String? dco_decode_opt_String(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_String(raw);
+  }
+
+  @protected
+  List<String>? dco_decode_opt_list_String(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_list_String(raw);
   }
 
   @protected
@@ -1061,6 +1118,17 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
   }
 
   @protected
+  List<String>? sse_decode_opt_list_String(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_list_String(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
   int sse_decode_u_16(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return deserializer.buffer.getUint16();
@@ -1248,6 +1316,19 @@ class LensBridgeRustLibApiImpl extends LensBridgeRustLibApiImplPlatform
     sse_encode_bool(self != null, serializer);
     if (self != null) {
       sse_encode_String(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_list_String(
+    List<String>? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_list_String(self, serializer);
     }
   }
 
