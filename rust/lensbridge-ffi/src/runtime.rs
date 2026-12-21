@@ -319,7 +319,9 @@ impl BridgeRuntime {
                 let mut buf = [0u8; 2048];
                 loop {
                     let now_us = rt_udp.mono_us();
-                    let now_ns = rt_udp.mono_ns();
+                    // Frame/audio PTS are mapped onto the host clock CoreMedia, CMIO and the
+                    // HAL audio driver use, not this process's start-relative clock.
+                    let now_ns = host_clock_ns();
                     match udp_socket.recv_from(&mut buf) {
                         Ok((n, _peer)) => {
                             let mut guard = rx_udp.lock().expect("rx mutex");
@@ -1832,6 +1834,24 @@ impl BridgeRuntime {
     }
 }
 
+/// Nanoseconds on the system host clock. On macOS this is `CLOCK_UPTIME_RAW`, identical to
+/// `mach_absolute_time()` after timebase conversion and so to `CMClockGetHostTimeClock`,
+/// `DispatchTime.uptimeNanoseconds` and the HAL audio driver's timestamps. Elsewhere
+/// `CLOCK_MONOTONIC`.
+pub(crate) fn host_clock_ns() -> u64 {
+    #[cfg(target_vendor = "apple")]
+    let clock = libc::CLOCK_UPTIME_RAW;
+    #[cfg(not(target_vendor = "apple"))]
+    let clock = libc::CLOCK_MONOTONIC;
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid out-pointer and `clock` a supported clock id.
+    unsafe { libc::clock_gettime(clock, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
 /// How long to wait for a fixed LensBridge port held by a previous, still-exiting instance.
 const PREFERRED_PORT_BIND_WAIT: Duration = Duration::from_secs(3);
 
@@ -2357,5 +2377,20 @@ mod tests {
             mac.inner.lock().unwrap().identity.public_key_b64()
         );
         assert!(paired.host_name.contains("Endpoint"));
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn host_clock_matches_mach_absolute_time() {
+        #[allow(deprecated)]
+        let (mach_ns, ours) = unsafe {
+            let mut tb = libc::mach_timebase_info { numer: 0, denom: 0 };
+            libc::mach_timebase_info(&mut tb);
+            let ticks = libc::mach_absolute_time();
+            let ours = host_clock_ns();
+            (ticks as u128 * tb.numer as u128 / tb.denom as u128, ours as u128)
+        };
+        let diff = ours.abs_diff(mach_ns);
+        assert!(diff < 1_000_000, "host clock off mach_absolute_time by {diff} ns");
     }
 }

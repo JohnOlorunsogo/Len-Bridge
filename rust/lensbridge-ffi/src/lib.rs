@@ -27,6 +27,7 @@ mod tests {
     use crate::runtime::global_runtime;
 
     static CALLBACK_FRAMES: AtomicU32 = AtomicU32::new(0);
+    static LAST_IDR_PTS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     extern "C" fn test_video_sink_cb(_ctx: *mut c_void, frame: *const LensBridgeVideoFrameView) {
         // The native sink is process-global, so frames from other tests' runtimes running in
@@ -40,6 +41,7 @@ mod tests {
             && view.pps_len > 0
             && view.hvcc_nals_len > 4;
         if is_expected_idr {
+            LAST_IDR_PTS_NS.store(view.mac_host_pts_ns, Ordering::SeqCst);
             CALLBACK_FRAMES.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -102,6 +104,13 @@ mod tests {
         assert!(
             CALLBACK_FRAMES.load(Ordering::SeqCst) >= 1,
             "C-ABI VideoToolbox callback must receive decrypted HVCC IDR frame over localhost UDP"
+        );
+        // PTS must be on the host clock (CMClockGetHostTimeClock), not process uptime.
+        let pts = LAST_IDR_PTS_NS.load(Ordering::SeqCst);
+        let host_now = crate::runtime::host_clock_ns();
+        assert!(
+            pts.abs_diff(host_now) < 2_000_000_000,
+            "frame PTS {pts} ns is not on the host clock (now {host_now} ns)"
         );
 
         // 4. Send a lens switch from Mac -> verify Android drains the command!
