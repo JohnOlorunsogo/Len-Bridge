@@ -37,6 +37,7 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val CHANNEL_NAME = "com.tekskillz.lensbridge/android_native"
         private const val REQ_MEDIA_PERMISSIONS = 5101
+        private const val REQ_MICROPHONE_PERMISSION = 5102
     }
 
     private var methodChannel: MethodChannel? = null
@@ -44,6 +45,9 @@ class MainActivity : FlutterActivity() {
     private var cameraPipeline: CameraEncoderPipeline? = null
     private var audioPipeline: AudioCapturePipeline? = null
     private var pendingStartStreamParams: PendingStartStream? = null
+
+    /** Audio was requested for the running stream but RECORD_AUDIO is not granted yet. */
+    private var audioAwaitingPermission = false
 
     private data class PendingStartStream(
         val width: Int,
@@ -249,6 +253,7 @@ class MainActivity : FlutterActivity() {
 
             "stop_stream" -> {
                 pendingStartStreamParams = null
+                audioAwaitingPermission = false
                 audioPipeline?.stop()
                 cam.stop()
                 stopService(Intent(this, CameraStreamService::class.java))
@@ -291,7 +296,8 @@ class MainActivity : FlutterActivity() {
         zoom: Float,
         startAudio: Boolean,
     ) {
-        startForegroundCompat(Intent(this, CameraStreamService::class.java))
+        val micGranted = hasPermission(Manifest.permission.RECORD_AUDIO)
+        startStreamService(includeMicrophone = startAudio && micGranted)
         surfaceProducer?.setSize(width.coerceAtMost(1920), height.coerceAtMost(1080))
         cam.setPreviewSurface(surfaceProducer?.surface)
         cam.startOrReconfigure(
@@ -303,9 +309,24 @@ class MainActivity : FlutterActivity() {
             cameraId = lensId,
             zoomRatio = zoom,
         )
-        if (startAudio && hasPermission(Manifest.permission.RECORD_AUDIO)) {
+        audioAwaitingPermission = startAudio && !micGranted
+        if (startAudio && micGranted) {
             audioPipeline?.start()
+        } else if (audioAwaitingPermission) {
+            // Video streams now; audio joins once the user allows the microphone.
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.RECORD_AUDIO),
+                REQ_MICROPHONE_PERMISSION,
+            )
         }
+    }
+
+    private fun startStreamService(includeMicrophone: Boolean) {
+        startForegroundCompat(
+            Intent(this, CameraStreamService::class.java)
+                .putExtra(CameraStreamService.EXTRA_INCLUDE_MICROPHONE, includeMicrophone),
+        )
     }
 
     override fun onRequestPermissionsResult(
@@ -314,6 +335,12 @@ class MainActivity : FlutterActivity() {
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (audioAwaitingPermission && hasPermission(Manifest.permission.RECORD_AUDIO)) {
+            audioAwaitingPermission = false
+            // Re-declare the service with the microphone type before capturing audio.
+            startStreamService(includeMicrophone = true)
+            audioPipeline?.start()
+        }
         if (requestCode == REQ_MEDIA_PERMISSIONS && hasPermission(Manifest.permission.CAMERA)) {
             val pending = pendingStartStreamParams ?: return
             val cam = cameraPipeline ?: return

@@ -1,5 +1,6 @@
 package com.tekskillz.lensbridge
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,7 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.pm.ServiceInfo
+import android.content.pm.PackageManager
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
@@ -30,6 +31,9 @@ class CameraStreamService : Service() {
         private const val CHANNEL_ID = "lensbridge_active_stream"
         private const val NOTIFICATION_ID = 4202
 
+        /** Boolean extra: also declare the microphone foreground-service type (audio streaming). */
+        const val EXTRA_INCLUDE_MICROPHONE = "com.tekskillz.lensbridge.extra.INCLUDE_MICROPHONE"
+
         @Volatile
         var currentThermalLevel: Int = 0
             private set
@@ -48,14 +52,20 @@ class CameraStreamService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        startCameraMicrophoneForeground()
         acquireRadioAndCpuLocks()
         registerThermalGovernor()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Declared on every start so audio can be added once RECORD_AUDIO is granted.
+        val includeMic = intent?.getBooleanExtra(EXTRA_INCLUDE_MICROPHONE, false) ?: false
+        if (!startStreamForeground(includeMic)) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         emitBatteryAndThermalSnapshot()
-        return START_STICKY
+        // Not sticky: a restart without the activity would hold wake locks with no camera.
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
@@ -64,7 +74,8 @@ class CameraStreamService : Service() {
         super.onDestroy()
     }
 
-    private fun startCameraMicrophoneForeground() {
+    /** Enters the foreground with only the types whose permissions are granted. */
+    private fun startStreamForeground(includeMicrophone: Boolean): Boolean {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val ch = NotificationChannel(
@@ -87,17 +98,30 @@ class CameraStreamService : Service() {
             .setOngoing(true)
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
-            )
-        } else {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             startForeground(NOTIFICATION_ID, notification)
+            return true
+        }
+        val types = StreamServiceTypes.forStream(
+            includeMicrophone = includeMicrophone,
+            cameraGranted = isGranted(Manifest.permission.CAMERA),
+            microphoneGranted = isGranted(Manifest.permission.RECORD_AUDIO),
+        )
+        if (types == 0) {
+            Log.w(TAG, "CAMERA not granted; not entering foreground")
+            return false
+        }
+        return try {
+            startForeground(NOTIFICATION_ID, notification, types)
+            true
+        } catch (e: SecurityException) {
+            Log.e(TAG, "startForeground rejected for types=$types: ${e.message}")
+            false
         }
     }
+
+    private fun isGranted(permission: String): Boolean =
+        checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
 
     private fun acquireRadioAndCpuLocks() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
