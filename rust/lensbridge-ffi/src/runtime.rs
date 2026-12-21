@@ -56,7 +56,8 @@ pub(crate) fn global_runtime() -> &'static Arc<BridgeRuntime> {
 #[allow(dead_code)]
 struct ActiveSenderMedia {
     peer_udp_addr: SocketAddr,
-    udp_socket: UdpSocket,
+    /// Shared so datagrams are sent (and paced) after `sender_media` is unlocked.
+    udp_socket: Arc<UdpSocket>,
     hevc_converter: BitstreamConverter,
     avc_converter: BitstreamConverter,
     opus_encoder: LowLatencyOpusEncoder,
@@ -1108,7 +1109,7 @@ impl BridgeRuntime {
             let mut sm = self.sender_media.lock().expect("sender media mutex");
             *sm = Some(ActiveSenderMedia {
                 peer_udp_addr,
-                udp_socket,
+                udp_socket: Arc::new(udp_socket),
                 hevc_converter: BitstreamConverter::new(WireCodecId::Hevc),
                 avc_converter: BitstreamConverter::new(WireCodecId::Avc),
                 opus_encoder,
@@ -1348,13 +1349,19 @@ impl BridgeRuntime {
         };
         match payload {
             Payload::MicroNack(nack) => {
-                let sm = self.sender_media.lock().expect("sender media mutex");
-                if let Some(ref active) = *sm {
-                    for pkt in active
-                        .packetizer
-                        .lookup_retransmits(&nack.missing_packet_seqs)
-                    {
-                        let _ = active.udp_socket.send_to(&pkt, active.peer_udp_addr);
+                let retransmit = {
+                    let sm = self.sender_media.lock().expect("sender media mutex");
+                    sm.as_ref().map(|active| {
+                        (
+                            Arc::clone(&active.udp_socket),
+                            active.peer_udp_addr,
+                            active.packetizer.lookup_retransmits(&nack.missing_packet_seqs),
+                        )
+                    })
+                };
+                if let Some((socket, addr, pkts)) = retransmit {
+                    for pkt in pkts {
+                        let _ = socket.send_to(&pkt, addr);
                     }
                 }
             }
@@ -1595,6 +1602,11 @@ impl BridgeRuntime {
 
         let is_video_frame = !(is_config_flag || conv_meta.is_config_only);
         let count = datagrams.len();
+        // Pace without the lock: a keyframe's datagrams are spread over milliseconds, and
+        // audio frames and Micro-NACK retransmits must not wait behind it.
+        let socket = Arc::clone(&active.udp_socket);
+        let peer = active.peer_udp_addr;
+        drop(sm);
         let mut prev_offset_us = 0u32;
         for dgram in datagrams {
             let delta_us = dgram.send_offset_us.saturating_sub(prev_offset_us);
@@ -1602,9 +1614,8 @@ impl BridgeRuntime {
                 thread::sleep(Duration::from_micros(delta_us as u64));
                 prev_offset_us = dgram.send_offset_us;
             }
-            let _ = active.udp_socket.send_to(&dgram.bytes, active.peer_udp_addr);
+            let _ = socket.send_to(&dgram.bytes, peer);
         }
-        drop(sm);
         if is_video_frame {
             self.record_video_frame_for_fps();
         }
@@ -2465,6 +2476,48 @@ mod tests {
         assert!(
             matches!(lowered, Some(k) if k < start_kbps),
             "expected update_format below {start_kbps} kbps, got {lowered:?}"
+        );
+    }
+
+    #[test]
+    fn audio_is_not_blocked_while_a_keyframe_is_being_paced() {
+        let (mac, phone) = paired_pair("Pacing");
+        pair(&mac, &phone);
+        // Stretch keyframe pacing to 200 ms so lock contention is unmistakable (debug-build
+        // AES-GCM packetization of 180 KB alone takes tens of ms, under the lock by design).
+        phone
+            .sender_media
+            .lock()
+            .unwrap()
+            .as_mut()
+            .expect("sender")
+            .packetizer
+            .set_idr_burst_spread_us(200_000);
+
+        let mut idr = Vec::new();
+        idr.extend_from_slice(&[0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01, 0xFF]);
+        idr.extend_from_slice(&[0, 0, 0, 1, 0x42, 0x01, 0x01, 0x60, 0x00]);
+        idr.extend_from_slice(&[0, 0, 0, 1, 0x44, 0x01, 0xC1, 0x73]);
+        idr.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01]);
+        idr.extend((0..180_000).map(|i| (i % 251) as u8 | 1));
+
+        let video_phone = Arc::clone(&phone);
+        let video = thread::spawn(move || {
+            video_phone
+                .push_android_encoded_video(&idr, 1_000, false, true, 0, false)
+                .unwrap()
+        });
+        // Well into the pacing window, after packetization finished.
+        thread::sleep(Duration::from_millis(100));
+        let t = Instant::now();
+        phone.push_android_audio_f32(&[0.05f32; 960], 1_000).unwrap();
+        let audio_wait = t.elapsed();
+        let video_elapsed_ok = !video.is_finished();
+        assert!(video.join().unwrap() > 150);
+        assert!(video_elapsed_ok, "keyframe must still be pacing when audio is pushed");
+        assert!(
+            audio_wait < Duration::from_millis(40),
+            "audio waited {audio_wait:?} behind keyframe pacing"
         );
     }
 }
