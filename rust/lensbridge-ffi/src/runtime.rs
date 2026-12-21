@@ -115,6 +115,8 @@ pub(crate) struct BridgeRuntime {
     /// A control link with no inbound bytes for this long is treated as dead, even if TCP has
     /// not noticed (Wi-Fi drop, Mac asleep or quit without FIN): Android stops streaming UDP.
     liveness_timeout_ms: AtomicU64,
+    /// How long `spawn_host_listeners` waits for the fixed ports before using random ones.
+    preferred_port_wait_ms: AtomicU64,
     /// Test hook: stop sending keepalives to simulate a peer that went silent.
     #[cfg(test)]
     suppress_heartbeats: AtomicBool,
@@ -168,6 +170,12 @@ impl BridgeRuntime {
             sender_media: Mutex::new(None),
             heartbeat_interval_ms: AtomicU64::new(CONTROL_HEARTBEAT_INTERVAL_MS),
             liveness_timeout_ms: AtomicU64::new(CONTROL_LIVENESS_TIMEOUT_MS),
+            // Test builds run many runtimes in one process; only the first can own the ports.
+            preferred_port_wait_ms: AtomicU64::new(if cfg!(test) {
+                0
+            } else {
+                PREFERRED_PORT_BIND_WAIT.as_millis() as u64
+            }),
             #[cfg(test)]
             suppress_heartbeats: AtomicBool::new(false),
         }
@@ -246,17 +254,25 @@ impl BridgeRuntime {
     }
 
     fn spawn_host_listeners(self: &Arc<Self>) -> Result<(), String> {
-        let tcp_listener = TcpListener::bind(("0.0.0.0", DEFAULT_LENSBRIDGE_USB_PORT))
-            .or_else(|_| TcpListener::bind(("0.0.0.0", 0)))
-            .map_err(|e| format!("failed to bind control TCP socket: {e}"))?;
+        // Paired phones reconnect to the port saved at pairing time, so wait for a previous
+        // instance to release it rather than silently moving to a random port.
+        let tcp_listener = bind_preferred_port(
+            DEFAULT_LENSBRIDGE_USB_PORT,
+            Duration::from_millis(self.preferred_port_wait_ms.load(Ordering::Relaxed)),
+            |port| TcpListener::bind(("0.0.0.0", port)),
+        )
+        .map_err(|e| format!("failed to bind control TCP socket: {e}"))?;
         let control_port = tcp_listener
             .local_addr()
             .map_err(|e| e.to_string())?
             .port();
 
-        let udp_socket = UdpSocket::bind(("0.0.0.0", DEFAULT_LENSBRIDGE_USB_PORT + 1))
-            .or_else(|_| UdpSocket::bind(("0.0.0.0", 0)))
-            .map_err(|e| format!("failed to bind media UDP socket: {e}"))?;
+        let udp_socket = bind_preferred_port(
+            DEFAULT_LENSBRIDGE_USB_PORT + 1,
+            Duration::from_millis(self.preferred_port_wait_ms.load(Ordering::Relaxed)),
+            |port| UdpSocket::bind(("0.0.0.0", port)),
+        )
+        .map_err(|e| format!("failed to bind media UDP socket: {e}"))?;
         let _ = configure_low_latency_udp_socket(&udp_socket);
         let media_udp_port = udp_socket.local_addr().map_err(|e| e.to_string())?.port();
 
@@ -1701,6 +1717,28 @@ impl BridgeRuntime {
     }
 }
 
+/// How long to wait for a fixed LensBridge port held by a previous, still-exiting instance.
+const PREFERRED_PORT_BIND_WAIT: Duration = Duration::from_secs(3);
+
+/// Binds `preferred` (retrying every 100 ms for up to `wait`), then falls back to an ephemeral
+/// port (`0`) only if it is still taken, e.g. by a second running instance.
+fn bind_preferred_port<T>(
+    preferred: u16,
+    wait: Duration,
+    mut bind: impl FnMut(u16) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match bind(preferred) {
+            Ok(sock) => return Ok(sock),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => return bind(0),
+        }
+    }
+}
+
 /// Maps a reassembled frame's Android capture PTS onto the Mac host clock.
 ///
 /// Config-only video frames (parameter sets / SEI) carry no picture and are often stamped
@@ -1997,5 +2035,30 @@ mod tests {
         thread::sleep(Duration::from_millis(1_200));
         assert!(is_streaming(&mac), "mac phase {}", mac.snapshot_status().phase);
         assert!(is_streaming(&android), "phone phase {}", android.snapshot_status().phase);
+    }
+
+    #[test]
+    fn preferred_port_is_reclaimed_after_a_previous_instance_releases_it() {
+        let held = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        let got = bind_preferred_port(port, Duration::from_secs(2), |p| {
+            TcpListener::bind(("127.0.0.1", p))
+        })
+        .unwrap();
+        assert_eq!(got.local_addr().unwrap().port(), port, "must not fall back to a random port");
+        releaser.join().unwrap();
+
+        // Still taken after the wait: fall back rather than fail.
+        let busy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let busy_port = busy.local_addr().unwrap().port();
+        let fallback = bind_preferred_port(busy_port, Duration::from_millis(200), |p| {
+            TcpListener::bind(("127.0.0.1", p))
+        })
+        .unwrap();
+        assert_ne!(fallback.local_addr().unwrap().port(), busy_port);
     }
 }
