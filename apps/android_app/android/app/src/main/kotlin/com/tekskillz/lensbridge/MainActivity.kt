@@ -134,6 +134,14 @@ class MainActivity : FlutterActivity() {
         cameraPipeline?.stop()
         surfaceProducer?.release()
         surfaceProducer = null
+        if (!isChangingConfigurations) {
+            // The camera is gone with this activity: release the foreground service's wake and
+            // Wi-Fi locks and end the Rust session so the Mac sees the phone leave at once.
+            stopService(Intent(this, CameraStreamService::class.java))
+            if (NativeMediaBridge.isLoaded) {
+                NativeMediaBridge.nativeDisconnectSession()
+            }
+        }
         super.onDestroy()
     }
 

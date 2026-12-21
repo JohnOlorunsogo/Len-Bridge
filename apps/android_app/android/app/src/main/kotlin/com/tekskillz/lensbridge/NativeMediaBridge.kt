@@ -49,4 +49,11 @@ object NativeMediaBridge {
         sampleCount: Int,
         capturePtsNs: Long,
     ): Int
+
+    /**
+     * Ends the Rust session with the Mac (stops UDP media, closes the control socket, returns
+     * to idle) when the capture UI goes away.
+     */
+    @JvmStatic
+    external fun nativeDisconnectSession()
 }

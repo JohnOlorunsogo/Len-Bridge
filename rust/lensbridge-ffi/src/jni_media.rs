@@ -68,6 +68,16 @@ mod android_jni {
         }
     }
 
+    /// Ends the session with the Mac when the Android capture UI is destroyed: stops UDP media,
+    /// returns the runtime to idle and closes the control socket.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_tekskillz_lensbridge_NativeMediaBridge_nativeDisconnectSession(
+        _env: JNIEnv<'_>,
+        _class: JClass<'_>,
+    ) {
+        global_runtime().disconnect_peer();
+    }
+
     /// Reads 20 ms (`960` samples/ch) of 16-bit signed PCM captured by low-latency Android audio,
     /// converts to float, Opus-encodes (`48 kHz` + in-band FEC), and transmits over UDP/USB.
     #[unsafe(no_mangle)]

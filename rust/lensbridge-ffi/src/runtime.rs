@@ -1178,6 +1178,19 @@ impl BridgeRuntime {
         }
     }
 
+    /// Android: ends the session with the Mac because the capture UI is going away. Stops the
+    /// UDP sender, returns to idle, and makes the control thread exit and close its socket so
+    /// the Mac sees the disconnect at once instead of after a liveness timeout.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))] // called from jni_media (Android)
+    pub(crate) fn disconnect_peer(&self) {
+        let conn_gen = self.inner.lock().expect("runtime mutex").active_control_gen;
+        self.on_android_control_disconnected(conn_gen);
+        let mut g = self.inner.lock().expect("runtime mutex");
+        if g.active_control_gen == conn_gen {
+            g.active_control_gen = g.active_control_gen.wrapping_add(1);
+        }
+    }
+
     fn record_video_frame_for_fps(&self) {
         let mut g = self.inner.lock().expect("runtime mutex");
         g.video_fps_frame_count = g.video_fps_frame_count.saturating_add(1);
@@ -2060,5 +2073,19 @@ mod tests {
         })
         .unwrap();
         assert_ne!(fallback.local_addr().unwrap().port(), busy_port);
+    }
+
+    #[test]
+    fn android_disconnect_stops_media_and_closes_the_mac_link_promptly() {
+        let (mac, android) = paired_pair("Teardown");
+        pair(&mac, &android);
+        assert!(is_streaming(&mac) && is_streaming(&android));
+
+        android.disconnect_peer();
+        assert!(!is_streaming(&android));
+        assert!(android.sender_media.lock().unwrap().is_none());
+        // Well under the 5 s liveness timeout: the socket itself was closed.
+        thread::sleep(Duration::from_millis(600));
+        assert!(!is_streaming(&mac), "mac phase {}", mac.snapshot_status().phase);
     }
 }
