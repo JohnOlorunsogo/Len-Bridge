@@ -6,7 +6,7 @@
 //! 3. **Tier 3 (Rate-Limited PLI + Reference Continuity):** Never emits broken P-frame chains to
 //!    `VideoToolbox`; holds clean last-frame and emits rate-limited PLIs until an IDR arrives.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use lensbridge_crypto::{AEAD_TAG_LEN, StatelessMediaOpener};
 
@@ -240,6 +240,20 @@ impl Default for ReassemblerConfig {
 
 /// Stateful media packet decryptor, reorder buffer, XOR FEC decoder, Micro-NACK scheduler,
 /// and reference-frame continuity filter.
+/// RTCP-style sequence accounting for one stream's receiver loss reports.
+#[derive(Debug, Default, Clone, Copy)]
+struct SeqAccounting {
+    base_ext: Option<u64>,
+    highest_ext: u64,
+    received: u64,
+}
+
+impl SeqAccounting {
+    fn expected(&self) -> u64 {
+        self.base_ext.map_or(0, |b| self.highest_ext - b + 1)
+    }
+}
+
 pub struct MediaReassembler {
     expected_session_tag: u16,
     opener: StatelessMediaOpener,
@@ -254,6 +268,14 @@ pub struct MediaReassembler {
     pub stats_nacks_sent: u64,
     pub stats_plis_sent: u64,
     pub stats_broken_pframes_dropped: u64,
+    /// Packets that arrived only because a Micro-NACK asked for them.
+    pub stats_retransmits_received: u64,
+    /// Per stream (`StreamId as usize`): first/highest extended seq and packets received.
+    seq_acct: [SeqAccounting; 2],
+    /// Video seqs requested by Micro-NACK and not yet received.
+    nacked_video_seqs: HashSet<u32>,
+    /// (expected, first-attempt received) at the previous loss report.
+    loss_report_prev: (u64, u64),
 }
 
 impl MediaReassembler {
@@ -277,13 +299,44 @@ impl MediaReassembler {
             stats_nacks_sent: 0,
             stats_plis_sent: 0,
             stats_broken_pframes_dropped: 0,
+            stats_retransmits_received: 0,
+            seq_acct: [SeqAccounting::default(); 2],
+            nacked_video_seqs: HashSet::new(),
+            loss_report_prev: (0, 0),
         }
+    }
+
+    /// Raw network loss since the previous call, in parts per million: packets that never
+    /// arrived (including ones FEC rebuilt) plus packets that arrived only as Micro-NACK
+    /// retransmits. Returns `None`, without starting a new interval, until at least
+    /// `min_expected` packets were due, so a quiet stream never reports a noisy ratio.
+    pub fn take_interval_loss_ppm(&mut self, min_expected: u64) -> Option<u32> {
+        let expected: u64 = self.seq_acct.iter().map(SeqAccounting::expected).sum();
+        let received: u64 = self.seq_acct.iter().map(|a| a.received).sum();
+        let first_attempt = received.saturating_sub(self.stats_retransmits_received);
+        let d_expected = expected.saturating_sub(self.loss_report_prev.0);
+        if d_expected < min_expected.max(1) {
+            return None;
+        }
+        let d_received = first_attempt.saturating_sub(self.loss_report_prev.1);
+        self.loss_report_prev = (expected, first_attempt);
+        let lost = d_expected.saturating_sub(d_received);
+        Some((lost.saturating_mul(1_000_000) / d_expected).min(1_000_000) as u32)
+    }
+
+    fn reset_loss_accounting(&mut self) {
+        self.seq_acct = [SeqAccounting::default(); 2];
+        self.nacked_video_seqs.clear();
+        self.stats_retransmits_received = 0;
+        self.loss_report_prev = (0, 0);
     }
 
     /// Updates `expected_session_tag` and `opener` on `SessionRekey`.
     pub fn rotate_keys(&mut self, new_session_tag: u16, new_opener: StatelessMediaOpener) {
         self.expected_session_tag = new_session_tag;
         self.opener = new_opener;
+        // The new sender restarts its sequence spaces.
+        self.reset_loss_accounting();
     }
 
     /// Ingests one raw UDP/USB media packet at monotonic timestamp `now_mono_us`.
@@ -309,7 +362,7 @@ impl MediaReassembler {
         let mut aead_tag = [0u8; AEAD_TAG_LEN];
         aead_tag.copy_from_slice(&raw_packet[ct_end..]);
 
-        self.opener.open_in_place(
+        let ext_seq = self.opener.open_in_place(
             header.stream_id as u8,
             header.packet_seq,
             &raw_packet[..MEDIA_HEADER_BYTES],
@@ -317,6 +370,20 @@ impl MediaReassembler {
             &aead_tag,
         )?;
         self.stats_packets_accepted += 1;
+        // The replay window guarantees each extended seq is counted once.
+        let acct = &mut self.seq_acct[header.stream_id as usize];
+        match acct.base_ext {
+            Some(base) if ext_seq < base => acct.base_ext = Some(ext_seq),
+            Some(_) => acct.highest_ext = acct.highest_ext.max(ext_seq),
+            None => {
+                acct.base_ext = Some(ext_seq);
+                acct.highest_ext = ext_seq;
+            }
+        }
+        acct.received += 1;
+        if header.stream_id == StreamId::Video && self.nacked_video_seqs.remove(&header.packet_seq) {
+            self.stats_retransmits_received += 1;
+        }
 
         let mut step = ReassemblyStep::default();
 
@@ -490,6 +557,10 @@ impl MediaReassembler {
                 if !missing.is_empty() {
                     inflight.nack_sent = true;
                     self.stats_nacks_sent += 1;
+                    if self.nacked_video_seqs.len() > 8_192 {
+                        self.nacked_video_seqs.clear(); // never answered; bound memory
+                    }
+                    self.nacked_video_seqs.extend(missing.iter().copied());
                     step.actions.push(RecoveryAction::SendMicroNack {
                         frame_id,
                         missing_packet_seqs: missing,

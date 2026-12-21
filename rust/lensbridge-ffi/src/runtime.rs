@@ -132,6 +132,9 @@ pub(crate) struct BridgeRuntime {
 /// handshake ([`crate::secure_control`]); version-1 peers sent them in plaintext.
 const CONTROL_PROTOCOL_VERSION: u32 = 2;
 
+/// How often the Mac turns reassembler counters into a loss figure for bitrate control.
+const LOSS_REPORT_INTERVAL: Duration = Duration::from_millis(500);
+
 /// Default keepalive interval for an idle control link.
 const CONTROL_HEARTBEAT_INTERVAL_MS: u64 = 1_000;
 /// Default silence after which a control link is considered dead.
@@ -317,7 +320,18 @@ impl BridgeRuntime {
             .spawn(move || {
                 let _ = udp_socket.set_read_timeout(Some(Duration::from_millis(4)));
                 let mut buf = [0u8; 2048];
+                let mut last_loss_report = Instant::now();
                 loop {
+                    if last_loss_report.elapsed() >= LOSS_REPORT_INTERVAL {
+                        last_loss_report = Instant::now();
+                        let mut guard = rx_udp.lock().expect("rx mutex");
+                        if let Some((ref mut reasm, _, _)) = *guard {
+                            // ~30 packets minimum so a near-idle stream never reports noise.
+                            if let Some(ppm) = reasm.take_interval_loss_ppm(30) {
+                                rt_udp.record_receiver_loss(ppm);
+                            }
+                        }
+                    }
                     let now_us = rt_udp.mono_us();
                     // Frame/audio PTS are mapped onto the host clock CoreMedia, CMIO and the
                     // HAL audio driver use, not this process's start-relative clock.
@@ -648,14 +662,16 @@ impl BridgeRuntime {
     fn run_control_writer(&self, mut stream: TcpStream, my_gen: u64, cipher: &ControlCipher) {
         let mut g = self.inner.lock().expect("runtime mutex");
         let cv = Arc::clone(&g.control_tx_cv);
-        let mut last_sent = Instant::now();
+        let mut last_ping = Instant::now();
         let mut next_ping_id = 1u64;
         loop {
             if g.active_control_gen != my_gen {
                 break;
             }
+            // Pings go out on a fixed schedule even while NACKs/PLIs flow: they are both the
+            // keepalive and the RTT probe for bitrate control.
             let heartbeat_due =
-                last_sent.elapsed() >= self.heartbeat_interval() && !self.heartbeats_suppressed();
+                last_ping.elapsed() >= self.heartbeat_interval() && !self.heartbeats_suppressed();
             if g.control_tx_queue.is_empty() && !heartbeat_due {
                 g = cv
                     .wait_timeout(g, Duration::from_millis(100))
@@ -664,8 +680,9 @@ impl BridgeRuntime {
                 continue;
             }
             let mut batch: Vec<ControlEnvelope> = g.control_tx_queue.drain(..).collect();
-            if batch.is_empty() {
+            if heartbeat_due {
                 // Keepalive: lets Android detect a dead Mac, and its ClockPong carries RTT.
+                last_ping = Instant::now();
                 let seq = next_seq(&mut g);
                 batch.push(ControlEnvelope {
                     seq,
@@ -678,7 +695,6 @@ impl BridgeRuntime {
                 next_ping_id += 1;
             }
             drop(g);
-            last_sent = Instant::now();
             let mut failed = false;
             for env in batch {
                 let written = seal_envelope(cipher, &env)
@@ -720,8 +736,8 @@ impl BridgeRuntime {
             g.is_charging = t.is_charging;
             g.thermal_status =
                 ThermalStatus::try_from(t.thermal_status).unwrap_or(ThermalStatus::None);
-            g.rtt_us = t.rtt_us;
-            g.packet_loss_ppm = t.packet_loss_ppm;
+            // RTT and loss are measured here (ClockPong, reassembler); the phone cannot see
+            // either and always reports 0.
             g.bitrate_kbps = t.bitrate_kbps;
             // Keep the phone's encoder rate separate: it must never mask a Mac that is
             // receiving nothing.
@@ -731,14 +747,32 @@ impl BridgeRuntime {
             g.active_zoom_ratio = t.active_zoom_ratio;
             g.oled_blackout_enabled = t.oled_blackout_active;
 
-            let thermal = g.thermal_status;
-            if let Some(cmd) = g
-                .session
-                .on_telemetry_tick(thermal, t.rtt_us, t.packet_loss_ppm)
-            {
+            let (thermal, rtt_us, loss_ppm) = (g.thermal_status, g.rtt_us, g.packet_loss_ppm);
+            if let Some(cmd) = g.session.on_telemetry_tick(thermal, rtt_us, loss_ppm) {
                 enqueue_session_commands(&mut g, vec![cmd], self.mono_us());
             }
+        } else if let Payload::ClockPong(pong) = payload {
+            let now_ns = self.mono_ns();
+            let turnaround = pong
+                .android_send_mono_ns
+                .saturating_sub(pong.android_recv_mono_ns);
+            let rtt_us = (now_ns
+                .saturating_sub(pong.mac_send_mono_ns)
+                .saturating_sub(turnaround)
+                / 1_000)
+                .max(1) as u32;
+            // RFC 6298-style smoothing (1/8 gain); first sample taken as-is.
+            g.rtt_us = if g.rtt_us == 0 {
+                rtt_us
+            } else {
+                ((g.rtt_us as u64 * 7 + rtt_us as u64) / 8) as u32
+            };
         }
+    }
+
+    /// Records the receiver's raw network loss for the last report interval.
+    fn record_receiver_loss(&self, loss_ppm: u32) {
+        self.inner.lock().expect("runtime mutex").packet_loss_ppm = loss_ppm;
     }
 
     fn handle_reassembly_step(
@@ -2392,5 +2426,45 @@ mod tests {
         };
         let diff = ours.abs_diff(mach_ns);
         assert!(diff < 1_000_000, "host clock off mach_absolute_time by {diff} ns");
+    }
+
+    #[test]
+    fn mac_measures_rtt_from_clock_pongs_and_phone_telemetry_cannot_zero_it() {
+        let (mac, phone) = paired_pair("Rtt");
+        for rt in [&mac, &phone] {
+            rt.heartbeat_interval_ms.store(50, Ordering::Relaxed);
+        }
+        pair(&mac, &phone);
+        // Phone telemetry (rtt_us = 0, loss = 0) arrives every 50 ms alongside the pongs.
+        thread::sleep(Duration::from_millis(600));
+        let status = mac.snapshot_status();
+        assert!(status.rtt_us > 0, "RTT must come from ClockPing/ClockPong");
+        assert!(status.rtt_us < 100_000, "loopback RTT {} us", status.rtt_us);
+    }
+
+    #[test]
+    fn receiver_loss_report_reaches_status_and_is_not_overwritten_by_phone() {
+        let (mac, phone) = paired_pair("Loss");
+        for rt in [&mac, &phone] {
+            rt.heartbeat_interval_ms.store(50, Ordering::Relaxed);
+        }
+        pair(&mac, &phone);
+        let start_kbps = mac.snapshot_status().bitrate_kbps;
+        phone.drain_android_commands();
+        mac.record_receiver_loss(40_000);
+        thread::sleep(Duration::from_millis(400));
+        assert_eq!(mac.snapshot_status().packet_loss_ppm, 40_000);
+
+        // 4% loss is congestion: the governor must tell the phone to lower its bitrate.
+        let lowered = phone
+            .drain_android_commands()
+            .into_iter()
+            .filter(|c| c.command_type == "update_format")
+            .map(|c| c.bitrate_kbps)
+            .min();
+        assert!(
+            matches!(lowered, Some(k) if k < start_kbps),
+            "expected update_format below {start_kbps} kbps, got {lowered:?}"
+        );
     }
 }

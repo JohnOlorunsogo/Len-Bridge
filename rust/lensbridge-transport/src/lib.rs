@@ -628,6 +628,76 @@ mod tests {
     }
 
     #[test]
+    fn receiver_loss_counts_missing_and_nack_recovered_packets_as_network_loss() {
+        let key = [0x33u8; 32];
+        let tag = 0x1234;
+        let sealer =
+            StatelessMediaSealer::new(MediaCipherSuite::Aes256Gcm, &key, 1, MediaDirection::AndroidToMac);
+        let opener =
+            StatelessMediaOpener::new(MediaCipherSuite::Aes256Gcm, &key, 1, MediaDirection::AndroidToMac);
+        let mut packetizer = MediaPacketizer::new(tag, sealer);
+        let mut reassembler = MediaReassembler::new(tag, opener, ReassemblerConfig::default());
+        let meta = |is_idr| OutboundFrameMeta {
+            stream_id: StreamId::Video,
+            codec: WireCodecId::Hevc,
+            capture_pts_us: 1_000_000,
+            is_idr,
+            is_config: false,
+            rotation: RotationQuadrant::Deg0,
+            mirror_horizontal: false,
+            clock_discontinuity: false,
+            enable_xor_fec: false,
+        };
+
+        // Clean frame: no loss.
+        let (_, pkts) = packetizer.packetize_frame(meta(true), &vec![7u8; 50_000]).unwrap();
+        let n = pkts.len() as u64;
+        for p in &pkts {
+            reassembler.ingest_packet(1_000, &p.bytes).unwrap();
+        }
+        assert_eq!(reassembler.take_interval_loss_ppm(10), Some(0));
+        assert_eq!(reassembler.take_interval_loss_ppm(10), None, "nothing new expected");
+
+        // Next frame: drop 2 packets, NACK-recover them. Residual loss is zero but the network
+        // still lost 2 of n packets, which is what bitrate control needs to see.
+        let (_, pkts) = packetizer.packetize_frame(meta(false), &vec![9u8; 50_000]).unwrap();
+        assert_eq!(pkts.len() as u64, n);
+        for (i, p) in pkts.iter().enumerate() {
+            if i == 3 || i == 4 {
+                continue;
+            }
+            reassembler.ingest_packet(2_000, &p.bytes).unwrap();
+        }
+        let step = reassembler.poll_timers(2_000 + ReassemblerConfig::default().reorder_window_us);
+        let nacked = step
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                RecoveryAction::SendMicroNack { missing_packet_seqs, .. } => Some(missing_packet_seqs.clone()),
+                _ => None,
+            })
+            .expect("nack");
+        let mut frames = Vec::new();
+        for r in packetizer.lookup_retransmits(&nacked) {
+            frames.extend(reassembler.ingest_packet(6_000, &r).unwrap().frames);
+        }
+        assert_eq!(frames.len(), 1, "frame recovered");
+        assert_eq!(reassembler.take_interval_loss_ppm(10), Some((2 * 1_000_000 / n) as u32));
+
+        // Third frame: the last packet never arrives at all.
+        let (_, pkts) = packetizer.packetize_frame(meta(false), &vec![5u8; 50_000]).unwrap();
+        for p in &pkts[..pkts.len() - 1] {
+            reassembler.ingest_packet(9_000, &p.bytes).unwrap();
+        }
+        // Not yet visible: seq accounting only knows packets up to the highest received.
+        assert_eq!(reassembler.take_interval_loss_ppm(10), Some(0));
+        // ...but a gap before the next arrival is.
+        let (_, next) = packetizer.packetize_frame(meta(false), &[1u8; 900]).unwrap();
+        reassembler.ingest_packet(10_000, &next[0].bytes).unwrap();
+        assert_eq!(reassembler.take_interval_loss_ppm(1), Some(500_000), "1 lost of 2 due");
+    }
+
+    #[test]
     fn pure_rust_opus_48khz_inband_fec_and_posix_shm_ring_roundtrip() {
         let mut enc = LowLatencyOpusEncoder::new(1, 64_000).unwrap();
         let mut dec = LowLatencyOpusDecoder::new(1).unwrap();
