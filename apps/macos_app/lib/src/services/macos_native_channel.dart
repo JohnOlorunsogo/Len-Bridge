@@ -86,6 +86,9 @@ abstract interface class MacNativeHostClient {
   /// Stream of asynchronous `OSSystemExtensionManager` status transitions.
   Stream<String> get extensionStatusUpdates;
 
+  /// Proximity records (UTF-8 JSON) read from nearby phones over Bluetooth.
+  Stream<String> get bleProximityEndpoints;
+
   /// Returns the zero-copy `FlutterTexture` ID sharing decoded `IOSurface`s.
   Future<int> getPreviewTextureId();
 
@@ -136,6 +139,8 @@ class MethodChannelMacNativeHostClient implements MacNativeHostClient {
       StreamController<String>.broadcast();
   final StreamController<String> _extStatusCtrl =
       StreamController<String>.broadcast();
+  final StreamController<String> _bleEndpointCtrl =
+      StreamController<String>.broadcast();
 
   Future<Object?> _handleIncomingCall(MethodCall call) async {
     switch (call.method) {
@@ -149,6 +154,11 @@ class MethodChannelMacNativeHostClient implements MacNativeHostClient {
         if (status != null && status.isNotEmpty) {
           _extStatusCtrl.add(status);
         }
+      case 'onBleProximityEndpoint':
+        final json = call.arguments as String?;
+        if (json != null && json.isNotEmpty) {
+          _bleEndpointCtrl.add(json);
+        }
     }
     return null;
   }
@@ -158,6 +168,9 @@ class MethodChannelMacNativeHostClient implements MacNativeHostClient {
 
   @override
   Stream<String> get extensionStatusUpdates => _extStatusCtrl.stream;
+
+  @override
+  Stream<String> get bleProximityEndpoints => _bleEndpointCtrl.stream;
 
   @override
   Future<int> getPreviewTextureId() async {
@@ -326,12 +339,23 @@ class FakeMacNativeHostClient implements MacNativeHostClient {
   final StreamController<String> _routes = StreamController<String>.broadcast();
   final StreamController<String> _extUpdates =
       StreamController<String>.broadcast();
+  final StreamController<String> _bleEndpoints =
+      StreamController<String>.broadcast();
+
+  /// Payloads passed to [startBleProximity].
+  final List<Uint8List> bleProximityStarts = <Uint8List>[];
+
+  /// Simulates CoreBluetooth reading a phone's proximity record.
+  void emitBleProximityEndpoint(String json) => _bleEndpoints.add(json);
 
   @override
   Stream<String> get menuBarRoutes => _routes.stream;
 
   @override
   Stream<String> get extensionStatusUpdates => _extUpdates.stream;
+
+  @override
+  Stream<String> get bleProximityEndpoints => _bleEndpoints.stream;
 
   @override
   Future<int> getPreviewTextureId() async => previewTextureId;
@@ -368,7 +392,9 @@ class FakeMacNativeHostClient implements MacNativeHostClient {
   }
 
   @override
-  Future<void> startBleProximity(Uint8List payload) async {}
+  Future<void> startBleProximity(Uint8List payload) async {
+    bleProximityStarts.add(payload);
+  }
 
   @override
   Future<void> updateMenuBarStatus({

@@ -245,6 +245,10 @@ abstract interface class BridgeControllerClient {
     required bool mounted,
   });
 
+  /// macOS: hands Rust a phone's BLE proximity record. Returns whether it came
+  /// from a trusted phone (and so updated the stationary-mount state).
+  bool ingestBleProximityPayload(Uint8List payload);
+
   /// macOS: sets the phone static keys allowed to reconnect with Noise_IK.
   void setTrustedPeerKeys(List<String> keysB64);
 
@@ -486,6 +490,10 @@ class RustBridgeControllerClient implements BridgeControllerClient {
   );
 
   @override
+  bool ingestBleProximityPayload(Uint8List payload) =>
+      rust_api.ingestBleProximityPayload(payload: payload);
+
+  @override
   void setTrustedPeerKeys(List<String> keysB64) =>
       rust_api.setTrustedPeerKeys(keysB64: keysB64);
 
@@ -712,6 +720,15 @@ class FakeBridgeControllerClient implements BridgeControllerClient {
     required bool mounted,
   }) =>
       Uint8List.fromList(const <int>[0x7B, 0x22, 0x76, 0x22, 0x3A, 0x31, 0x7D]);
+
+  /// Records passed to [ingestBleProximityPayload] (macOS side, for tests).
+  final List<Uint8List> ingestedBleProximityPayloads = <Uint8List>[];
+
+  @override
+  bool ingestBleProximityPayload(Uint8List payload) {
+    ingestedBleProximityPayloads.add(payload);
+    return true;
+  }
 
   List<String>? _trustedPeerKeys;
 

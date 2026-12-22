@@ -267,6 +267,13 @@ pub fn drain_android_hardware_commands() -> Vec<FfiAndroidHardwareCommand> {
     global_runtime().drain_android_commands()
 }
 
+/// macOS: handles a phone's BLE proximity record read over CoreBluetooth. Returns whether it
+/// came from a trusted phone (and so updated the stationary-mount state).
+#[frb(sync)]
+pub fn ingest_ble_proximity_payload(payload: Vec<u8>) -> Result<bool, String> {
+    global_runtime().ingest_ble_proximity(&payload)
+}
+
 /// Builds a compact (`<= 180B`) BLE GATT proximity bootstrap payload for CoreBluetooth / Android BLE.
 #[frb(sync)]
 pub fn build_ble_proximity_payload(

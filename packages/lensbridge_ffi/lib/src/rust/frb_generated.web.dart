@@ -68,6 +68,9 @@ abstract class LensBridgeRustLibApiImplPlatform
   List<FfiLensCapability> dco_decode_list_ffi_lens_capability(dynamic raw);
 
   @protected
+  List<int> dco_decode_list_prim_u_8_loose(dynamic raw);
+
+  @protected
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
 
   @protected
@@ -148,6 +151,9 @@ abstract class LensBridgeRustLibApiImplPlatform
   List<FfiLensCapability> sse_decode_list_ffi_lens_capability(
     SseDeserializer deserializer,
   );
+
+  @protected
+  List<int> sse_decode_list_prim_u_8_loose(SseDeserializer deserializer);
 
   @protected
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
@@ -247,6 +253,9 @@ abstract class LensBridgeRustLibApiImplPlatform
     List<FfiLensCapability> self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_list_prim_u_8_loose(List<int> self, SseSerializer serializer);
 
   @protected
   void sse_encode_list_prim_u_8_strict(

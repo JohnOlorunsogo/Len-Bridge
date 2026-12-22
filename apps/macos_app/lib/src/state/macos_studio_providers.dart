@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/widgets.dart';
@@ -134,6 +135,7 @@ class MacStudioController extends Notifier<MacStudioState> {
 
   Timer? _pollTimer;
   StreamSubscription<String>? _extSub;
+  StreamSubscription<String>? _bleSub;
 
   /// Whether a LensBridge window is on screen (from the app lifecycle).
   bool _windowVisible = true;
@@ -154,6 +156,7 @@ class MacStudioController extends Notifier<MacStudioState> {
     ref.onDispose(() {
       _pollTimer?.cancel();
       unawaited(_extSub?.cancel());
+      unawaited(_bleSub?.cancel());
       _lifecycle?.dispose();
     });
     _lifecycle = AppLifecycleListener(onStateChange: _onLifecycleChanged);
@@ -196,6 +199,8 @@ class MacStudioController extends Notifier<MacStudioState> {
     final usb = await bridge.scanUsbAndAdbDevices();
     final snap = bridge.readTelemetry();
 
+    await _startBleProximity(bridge, native, integration.localIpv4Addresses);
+
     await _extSub?.cancel();
     _extSub = native.extensionStatusUpdates.listen((String nextStatus) {
       state = state.copyWith(
@@ -226,6 +231,34 @@ class MacStudioController extends Notifier<MacStudioState> {
       );
     }
     _log.info('LensBridge macOS Studio initialized (${identity.controlPort})');
+  }
+
+  /// Advertises this Mac's addresses over Bluetooth and listens for nearby
+  /// phones' proximity records, which tell Rust when a trusted phone is docked.
+  /// Works when the Wi-Fi network filters mDNS. Bluetooth being off or denied
+  /// only loses this hint.
+  Future<void> _startBleProximity(
+    BridgeControllerClient bridge,
+    MacNativeHostClient native,
+    List<String> lanIps,
+  ) async {
+    await _bleSub?.cancel();
+    _bleSub = native.bleProximityEndpoints.listen((String json) {
+      try {
+        bridge.ingestBleProximityPayload(
+          Uint8List.fromList(utf8.encode(json)),
+        );
+      } on Object catch (e) {
+        _log.fine('Ignoring malformed BLE proximity record: $e');
+      }
+    });
+    try {
+      await native.startBleProximity(
+        bridge.buildBleProximityPayload(candidateIps: lanIps, mounted: false),
+      );
+    } on Object catch (e) {
+      _log.warning('BLE proximity unavailable: $e');
+    }
   }
 
   /// Hands Rust the phones allowed to reconnect with Noise_IK. A fresh identity

@@ -2059,6 +2059,26 @@ impl BridgeRuntime {
         );
     }
 
+    /// Mac: handles a phone's BLE proximity record read by CoreBluetooth. Only a phone this Mac
+    /// trusts (paired by QR, or the current peer) may change the mount state; returns whether
+    /// the record was accepted. The record is unauthenticated (its fingerprint is public), so
+    /// it only ever moves the session between Idle and Armed, never opens a connection.
+    pub(crate) fn ingest_ble_proximity(&self, payload: &[u8]) -> Result<bool, String> {
+        let endpoint = BleProximityEndpoint::from_gatt_bytes(payload).map_err(|e| e.to_string())?;
+        let trusted = {
+            let g = self.inner.lock().expect("runtime mutex");
+            g.trusted_peer_keys
+                .iter()
+                .flatten()
+                .chain(g.paired_peer_pub.iter())
+                .any(|key| lensbridge_crypto::public_key_fingerprint(key) == endpoint.fp)
+        };
+        if trusted {
+            self.report_stationary_mount(endpoint.mounted);
+        }
+        Ok(trusted)
+    }
+
     pub(crate) fn report_stationary_mount(&self, mounted: bool) {
         let now_us = self.mono_us();
         let mut g = self.inner.lock().expect("runtime mutex");
@@ -2668,6 +2688,27 @@ mod tests {
         assert!(stranger
             .connect_paired_host("127.0.0.1".into(), port, mac_pub, "Stranger".into())
             .is_err());
+    }
+
+    #[test]
+    fn mac_accepts_ble_mount_state_only_from_a_trusted_phone() {
+        let (mac, phone) = paired_pair("Ble");
+        pair(&mac, &phone);
+        let mounted = phone.build_ble_gatt_payload(vec!["192.168.1.9".into()], true).unwrap();
+        assert_eq!(mac.ingest_ble_proximity(&mounted), Ok(true));
+        assert!(mac.snapshot_status().stationary_mount_active);
+
+        let stranger = BridgeRuntime::new_for_test();
+        stranger.init_node("Stranger".into(), None, None, false).unwrap();
+        let spoofed = stranger.build_ble_gatt_payload(vec![], false).unwrap();
+        assert_eq!(mac.ingest_ble_proximity(&spoofed), Ok(false));
+        assert!(mac.snapshot_status().stationary_mount_active, "stranger cannot change it");
+
+        let handheld = phone.build_ble_gatt_payload(vec![], false).unwrap();
+        assert_eq!(mac.ingest_ble_proximity(&handheld), Ok(true));
+        assert!(!mac.snapshot_status().stationary_mount_active);
+
+        assert!(mac.ingest_ble_proximity(b"not json").is_err());
     }
 
     fn small_hevc_idr() -> Vec<u8> {

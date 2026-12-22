@@ -153,6 +153,13 @@ List<FfiLensCapability> getPeerLensCapabilities() =>
 List<FfiAndroidHardwareCommand> drainAndroidHardwareCommands() =>
     LensBridgeRustLib.instance.api.crateApiDrainAndroidHardwareCommands();
 
+/// macOS: handles a phone's BLE proximity record read over CoreBluetooth. Returns whether it
+/// came from a trusted phone (and so updated the stationary-mount state).
+bool ingestBleProximityPayload({required List<int> payload}) =>
+    LensBridgeRustLib.instance.api.crateApiIngestBleProximityPayload(
+      payload: payload,
+    );
+
 /// Builds a compact (`<= 180B`) BLE GATT proximity bootstrap payload for CoreBluetooth / Android BLE.
 Uint8List buildBleProximityPayload({
   required List<String> candidateIps,
