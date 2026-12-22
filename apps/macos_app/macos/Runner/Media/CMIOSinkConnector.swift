@@ -6,6 +6,68 @@ import Darwin
 import Foundation
 import Metal
 
+/// Remembers every CoreMediaIO property listener it adds so they can be removed again: CMIO keeps
+/// a listener (and the connector it captures) alive until it is removed with the same block.
+final class CMIOListenerRegistry {
+  typealias ListenerCall = (
+    CMIOObjectID, CMIOObjectPropertyAddress, DispatchQueue, @escaping CMIOObjectPropertyListenerBlock
+  ) -> OSStatus
+
+  private struct Entry {
+    let object: CMIOObjectID
+    let address: CMIOObjectPropertyAddress
+    let block: CMIOObjectPropertyListenerBlock
+  }
+
+  private let queue: DispatchQueue
+  private let addListener: ListenerCall
+  private let removeListener: ListenerCall
+  private var entries: [Entry] = []
+
+  init(
+    queue: DispatchQueue,
+    add: @escaping ListenerCall = { object, address, queue, block in
+      var address = address
+      return CMIOObjectAddPropertyListenerBlock(object, &address, queue, block)
+    },
+    remove: @escaping ListenerCall = { object, address, queue, block in
+      var address = address
+      return CMIOObjectRemovePropertyListenerBlock(object, &address, queue, block)
+    }
+  ) {
+    self.queue = queue
+    self.addListener = add
+    self.removeListener = remove
+  }
+
+  var count: Int { entries.count }
+
+  func add(
+    object: CMIOObjectID,
+    selector: CMIOObjectPropertySelector,
+    block: @escaping CMIOObjectPropertyListenerBlock
+  ) {
+    let address = CMIOObjectPropertyAddress(
+      mSelector: selector,
+      mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
+      mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
+    )
+    if addListener(object, address, queue, block) == kCMIOHardwareNoError {
+      entries.append(Entry(object: object, address: address, block: block))
+    }
+  }
+
+  /// Removes the listeners on `object`, or every listener when `object` is nil.
+  func removeAll(on object: CMIOObjectID? = nil) {
+    entries.removeAll { entry in
+      guard object == nil || entry.object == object else { return false }
+      // A device that already vanished reports an error here; the entry is dropped either way.
+      _ = removeListener(entry.object, entry.address, queue, entry.block)
+      return true
+    }
+  }
+}
+
 /// Connects the unsandboxed Hardened-Runtime Host App to `"LensBridge Camera"`'s sandboxed
 /// `CMIOExtension` Sink stream, maintains the AMFI App Group PID + start-time lease
 /// (`host_sink_lease.json`), observes `4cc_clnt_glob_0000` / `4cc_fmti_glob_0000` DAL consumer
@@ -26,6 +88,7 @@ final class CMIOSinkConnector {
   private var deviceId: CMIODeviceID = 0
   private var observedDeviceId: CMIODeviceID = 0
   private var observingHardwareDevices = false
+  private let listeners: CMIOListenerRegistry
   private var sinkStreamId: CMIOStreamID = 0
   private var sinkQueue: CMSimpleQueue?
   private var sinkStarted = false
@@ -34,7 +97,7 @@ final class CMIOSinkConnector {
   /// virtual camera (from `4cc_fmti_glob_0000`), so frames can be rendered at that size.
   var onConsumerFormatChanged: ((Int, Int) -> Void)?
 
-  init() {
+  init(listeners: CMIOListenerRegistry? = nil) {
     if let dev = MTLCreateSystemDefaultDevice() {
       self.ciContext = CIContext(
         mtlDevice: dev,
@@ -46,6 +109,7 @@ final class CMIOSinkConnector {
     } else {
       self.ciContext = CIContext()
     }
+    self.listeners = listeners ?? CMIOListenerRegistry(queue: ioQueue)
   }
 
   func start() {
@@ -60,7 +124,18 @@ final class CMIOSinkConnector {
   func stop() {
     ioQueue.sync {
       resetSinkAttachmentLocked()
+      // Without this every start/stop cycle left listeners behind that kept firing (and kept
+      // this connector alive) for a device the connector no longer used.
+      listeners.removeAll()
+      observingHardwareDevices = false
+      observedDeviceId = 0
+      deviceId = 0
     }
+  }
+
+  /// Number of CoreMediaIO property listeners currently installed (for tests).
+  var installedListenerCount: Int {
+    ioQueue.sync { listeners.count }
   }
 
   /// Enqueues an `IOSurface`-backed `CVPixelBuffer` stamped onto `CMClockGetHostTimeClock()`
@@ -196,22 +271,16 @@ final class CMIOSinkConnector {
   private func observeHardwareDeviceChangesLocked() {
     guard !observingHardwareDevices else { return }
     observingHardwareDevices = true
-    var addr = CMIOObjectPropertyAddress(
-      mSelector: CMIOObjectPropertySelector(kCMIOHardwarePropertyDevices),
-      mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
-      mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
-    )
-    CMIOObjectAddPropertyListenerBlock(
-      CMIOObjectID(kCMIOObjectSystemObject),
-      &addr,
-      ioQueue
+    listeners.add(
+      object: CMIOObjectID(kCMIOObjectSystemObject),
+      selector: CMIOObjectPropertySelector(kCMIOHardwarePropertyDevices)
     ) { [weak self] _, _ in
       guard let self else { return }
       let currentDev = self.findLensBridgeDeviceId()
       if currentDev == nil {
         self.resetSinkAttachmentLocked()
+        self.stopObservingDemandLocked()
         self.deviceId = 0
-        self.observedDeviceId = 0
         lensbridge_notify_dal_demand(0, 1920, 1080, 60)
       } else if let currentDev, currentDev != self.deviceId || !self.sinkStarted {
         self.resetSinkAttachmentLocked()
@@ -314,6 +383,9 @@ final class CMIOSinkConnector {
   private func attachToCameraDevice(_ dev: CMIODeviceID) {
     self.deviceId = dev
     if observedDeviceId != dev {
+      // The extension re-registered under a new device id: drop the old device's listeners
+      // before adding them on the new one.
+      stopObservingDemandLocked()
       observedDeviceId = dev
       observeDemandProperties(on: dev)
     }
@@ -406,15 +478,17 @@ final class CMIOSinkConnector {
 
   private func observeDemandProperties(on dev: CMIODeviceID) {
     for sel in [Self.fourCcClientCount, Self.fourCcFormatInfo] {
-      var addr = CMIOObjectPropertyAddress(
-        mSelector: sel,
-        mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
-        mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain)
-      )
-      CMIOObjectAddPropertyListenerBlock(dev, &addr, ioQueue) { [weak self] _, _ in
+      listeners.add(object: dev, selector: sel) { [weak self] _, _ in
         self?.pollAndForwardDemandProperties(on: dev)
       }
     }
+  }
+
+  private func stopObservingDemandLocked() {
+    if observedDeviceId != 0 {
+      listeners.removeAll(on: observedDeviceId)
+    }
+    observedDeviceId = 0
   }
 
   private func pollAndForwardDemandProperties(on dev: CMIODeviceID) {

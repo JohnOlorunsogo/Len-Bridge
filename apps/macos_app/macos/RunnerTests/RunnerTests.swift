@@ -1,4 +1,5 @@
 import Cocoa
+import CoreMediaIO
 import CoreImage
 import FlutterMacOS
 import XCTest
@@ -69,5 +70,62 @@ class RunnerTests: XCTestCase {
     // Back to 1080p: the cached 720p pool must not be reused.
     pipeline.setOutputDimensions(width: 1920, height: 1080)
     XCTAssertEqual(size(pipeline.processFrame(input, rotationQuadrant: 1, wireMirror: false)), [1920, 1080])
+  }
+
+  // MARK: - CMIO listener bookkeeping
+
+  /// Records listener adds and removes instead of touching CoreMediaIO.
+  private final class ListenerLog {
+    var added: [(CMIOObjectID, CMIOObjectPropertySelector)] = []
+    var removed: [(CMIOObjectID, CMIOObjectPropertySelector)] = []
+
+    func registry(queue: DispatchQueue = DispatchQueue(label: "test.cmio")) -> CMIOListenerRegistry {
+      CMIOListenerRegistry(
+        queue: queue,
+        add: { [unowned self] object, address, _, _ in
+          self.added.append((object, address.mSelector))
+          return OSStatus(kCMIOHardwareNoError)
+        },
+        remove: { [unowned self] object, address, _, _ in
+          self.removed.append((object, address.mSelector))
+          return OSStatus(kCMIOHardwareNoError)
+        }
+      )
+    }
+  }
+
+  func testListenerRegistryRemovesOnlyTheGivenObjectsListeners() {
+    let log = ListenerLog()
+    let registry = log.registry()
+    registry.add(object: 7, selector: 0x636C_6E74) { _, _ in }
+    registry.add(object: 7, selector: 0x666D_7469) { _, _ in }
+    registry.add(object: 1, selector: 0x6465_7623) { _, _ in }
+
+    registry.removeAll(on: 7)
+    XCTAssertEqual(log.removed.map { $0.0 }, [7, 7])
+    XCTAssertEqual(log.removed.map { $0.1 }, [0x636C_6E74, 0x666D_7469])
+    XCTAssertEqual(registry.count, 1)
+
+    registry.removeAll()
+    XCTAssertEqual(registry.count, 0)
+    XCTAssertEqual(log.removed.count, 3)
+  }
+
+  func testSinkConnectorStopRemovesEveryListenerItAdded() {
+    let log = ListenerLog()
+    let connector = CMIOSinkConnector(listeners: log.registry())
+
+    connector.start()
+    let installed = connector.installedListenerCount
+    XCTAssertGreaterThanOrEqual(installed, 1, "watches the system device list")
+
+    connector.stop()
+    XCTAssertEqual(connector.installedListenerCount, 0)
+    XCTAssertEqual(log.removed.count, log.added.count)
+
+    // A restart installs the same listeners again rather than nothing (or duplicates).
+    connector.start()
+    XCTAssertEqual(connector.installedListenerCount, installed)
+    connector.stop()
   }
 }
