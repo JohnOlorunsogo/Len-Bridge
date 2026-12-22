@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
@@ -60,9 +61,21 @@ class MainActivity : FlutterActivity() {
         val enableAudio: Boolean,
     )
 
+    /**
+     * Lets the Rust reconnect find the Mac over mDNS when its saved address is stale. Android
+     * drops inbound multicast unless an app holds this lock, and CameraStreamService only holds
+     * its own while streaming, i.e. never during an idle reconnect.
+     */
+    private var reconnectMulticastLock: WifiManager.MulticastLock? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        reconnectMulticastLock = wifi?.createMulticastLock("LensBridge::ReconnectMdns")?.apply {
+            setReferenceCounted(false)
+            runCatching { acquire() }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -128,6 +141,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        reconnectMulticastLock?.let { lock -> if (lock.isHeld) lock.release() }
+        reconnectMulticastLock = null
         CompanionBleService.mountStateListener = null
         CameraStreamService.telemetryListener = null
         audioPipeline?.stop()

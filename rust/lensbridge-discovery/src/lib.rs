@@ -1,11 +1,12 @@
 //! Hybrid USB (`nusb`), BLE GATT proximity IP bootstrap, and Bonjour/mDNS (`_lensbridge._udp.local.`)
 //! endpoint discovery and automatic transport ranking.
 
-use std::collections::HashMap;
-use std::net::IpAddr;
+use std::collections::{BTreeMap, HashMap};
+use std::net::Ipv4Addr;
+use std::time::{Duration, Instant};
 
 use lensbridge_proto::TransportKind;
-use mdns_sd::{ServiceDaemon, ServiceInfo};
+use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -140,6 +141,55 @@ pub fn select_primary_and_failover(
     (primary, wireless_backup)
 }
 
+/// A LensBridge host resolved on the LAN by [`MdnsDiscoveryAgent::browse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MdnsHostRecord {
+    /// mDNS instance name (the host's key fingerprint).
+    pub instance: String,
+    pub display_name: String,
+    /// Fingerprint of the host's static key, as advertised in the `fp` TXT record.
+    pub fingerprint: String,
+    /// Routable IPv4 addresses, sorted; never loopback or link-local.
+    pub ipv4: Vec<Ipv4Addr>,
+    pub control_port: u16,
+    pub media_udp_port: u16,
+}
+
+impl MdnsHostRecord {
+    /// Builds a record from a resolved service, or `None` when it is not a usable LensBridge host.
+    pub fn from_service_info(info: &ServiceInfo) -> Option<Self> {
+        if info.get_property_val_str("ver") != Some("1") {
+            return None;
+        }
+        let fingerprint = info.get_property_val_str("fp")?.to_string();
+        let media_udp_port = info.get_property_val_str("udp")?.parse().ok()?;
+        let mut ipv4: Vec<Ipv4Addr> = info
+            .get_addresses_v4()
+            .into_iter()
+            .copied()
+            .filter(|ip| !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified())
+            .collect();
+        ipv4.sort();
+        if ipv4.is_empty() {
+            return None;
+        }
+        let fullname = info.get_fullname();
+        let instance = fullname
+            .strip_suffix(LENSBRIDGE_MDNS_SERVICE_TYPE)
+            .map(|n| n.trim_end_matches('.'))
+            .unwrap_or(fullname)
+            .to_string();
+        Some(Self {
+            instance,
+            display_name: info.get_property_val_str("name").unwrap_or_default().to_string(),
+            fingerprint,
+            ipv4,
+            control_port: info.get_port(),
+            media_udp_port,
+        })
+    }
+}
+
 /// Wrapper around `mdns-sd` advertising and browsing `_lensbridge._udp.local.` on the local LAN.
 pub struct MdnsDiscoveryAgent {
     daemon: ServiceDaemon,
@@ -157,13 +207,13 @@ impl MdnsDiscoveryAgent {
         })
     }
 
-    /// Advertises this host or companion on `_lensbridge._udp.local.`.
+    /// Advertises this host on `_lensbridge._udp.local.` with every non-loopback interface
+    /// address, kept current by the daemon as interfaces come and go.
     pub fn advertise_host(
         &mut self,
         instance_id: &str,
         display_name: &str,
         pub_fingerprint: &str,
-        ip: IpAddr,
         control_port: u16,
         media_udp_port: u16,
     ) -> Result<(), DiscoveryError> {
@@ -178,11 +228,12 @@ impl MdnsDiscoveryAgent {
             LENSBRIDGE_MDNS_SERVICE_TYPE,
             instance_id,
             &host_label,
-            ip,
+            (),
             control_port,
             Some(props),
         )
-        .map_err(|e| DiscoveryError::Mdns(e.to_string()))?;
+        .map_err(|e| DiscoveryError::Mdns(e.to_string()))?
+        .enable_addr_auto();
 
         let fullname = info.get_fullname().to_string();
         self.daemon
@@ -190,6 +241,29 @@ impl MdnsDiscoveryAgent {
             .map_err(|e| DiscoveryError::Mdns(e.to_string()))?;
         self.registered_fullname = Some(fullname);
         Ok(())
+    }
+
+    /// Collects the LensBridge hosts that resolve within `timeout`, one record per instance.
+    pub fn browse(&self, timeout: Duration) -> Result<Vec<MdnsHostRecord>, DiscoveryError> {
+        let events = self
+            .daemon
+            .browse(LENSBRIDGE_MDNS_SERVICE_TYPE)
+            .map_err(|e| DiscoveryError::Mdns(e.to_string()))?;
+        let deadline = Instant::now() + timeout;
+        let mut found: BTreeMap<String, MdnsHostRecord> = BTreeMap::new();
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match events.recv_timeout(left) {
+                Ok(ServiceEvent::ServiceResolved(info)) => {
+                    if let Some(rec) = MdnsHostRecord::from_service_info(&info) {
+                        found.insert(rec.instance.clone(), rec);
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        let _ = self.daemon.stop_browse(LENSBRIDGE_MDNS_SERVICE_TYPE);
+        Ok(found.into_values().collect())
     }
 
     /// Cleanly unregisters and shuts down the mDNS service daemon.
@@ -204,6 +278,83 @@ impl MdnsDiscoveryAgent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn service(addrs: &[std::net::IpAddr], props: &[(&str, &str)]) -> ServiceInfo {
+        let props: HashMap<String, String> =
+            props.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        ServiceInfo::new(
+            LENSBRIDGE_MDNS_SERVICE_TYPE,
+            "a1b2c3d4",
+            "lensbridge-a1b2c3d4.local.",
+            addrs,
+            55501,
+            Some(props),
+        )
+        .unwrap()
+    }
+
+    const HOST_PROPS: &[(&str, &str)] =
+        &[("ver", "1"), ("name", "Studio Mac"), ("fp", "a1b2c3d4"), ("udp", "55502")];
+
+    #[test]
+    fn mdns_record_keeps_only_routable_ipv4_addresses() {
+        let addrs: Vec<std::net::IpAddr> = vec![
+            "192.168.1.42".parse().unwrap(),
+            "127.0.0.1".parse().unwrap(),
+            "169.254.10.3".parse().unwrap(),
+            "10.0.0.7".parse().unwrap(),
+        ];
+        let rec = MdnsHostRecord::from_service_info(&service(&addrs, HOST_PROPS)).unwrap();
+        assert_eq!(
+            rec,
+            MdnsHostRecord {
+                instance: "a1b2c3d4".into(),
+                display_name: "Studio Mac".into(),
+                fingerprint: "a1b2c3d4".into(),
+                ipv4: vec!["10.0.0.7".parse().unwrap(), "192.168.1.42".parse().unwrap()],
+                control_port: 55501,
+                media_udp_port: 55502,
+            }
+        );
+    }
+
+    #[test]
+    fn mdns_record_rejects_loopback_only_and_foreign_services() {
+        let loopback: Vec<std::net::IpAddr> = vec!["127.0.0.1".parse().unwrap()];
+        // What the host used to advertise: useless to a phone on the LAN.
+        assert!(MdnsHostRecord::from_service_info(&service(&loopback, HOST_PROPS)).is_none());
+
+        let lan: Vec<std::net::IpAddr> = vec!["192.168.1.42".parse().unwrap()];
+        assert!(MdnsHostRecord::from_service_info(&service(&lan, &[("ver", "1")])).is_none());
+        assert!(
+            MdnsHostRecord::from_service_info(&service(
+                &lan,
+                &[("ver", "9"), ("fp", "x"), ("udp", "1")]
+            ))
+            .is_none()
+        );
+    }
+
+    /// Needs a multicast-capable network interface, so it is not part of the default run:
+    /// `cargo test -p lensbridge-discovery -- --ignored`.
+    #[test]
+    #[ignore]
+    fn advertised_host_is_browsable_with_its_lan_address() {
+        let mut host = MdnsDiscoveryAgent::new().unwrap();
+        host.advertise_host("e2e0f1a2", "Browse Test Mac", "e2e0f1a2", 55701, 55702)
+            .unwrap();
+        let phone = MdnsDiscoveryAgent::new().unwrap();
+        let found = phone.browse(Duration::from_secs(3)).unwrap();
+        let rec = found
+            .iter()
+            .find(|r| r.fingerprint == "e2e0f1a2")
+            .expect("host resolved over mDNS");
+        assert_eq!((rec.control_port, rec.media_udp_port), (55701, 55702));
+        assert!(!rec.ipv4.is_empty());
+        assert!(rec.ipv4.iter().all(|ip| !ip.is_loopback()));
+        host.shutdown();
+        phone.shutdown();
+    }
 
     #[test]
     fn ble_gatt_proximity_payload_stays_within_ble_mtu_and_roundtrips() {

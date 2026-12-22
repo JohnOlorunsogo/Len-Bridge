@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
@@ -20,7 +20,7 @@ use lensbridge_crypto::{
     StatelessMediaOpener, StatelessMediaSealer, decode_exact_32, generate_media_seed,
 };
 use lensbridge_discovery::{
-    BleProximityEndpoint, LENSBRIDGE_BLE_SERVICE_UUID, MdnsDiscoveryAgent,
+    BleProximityEndpoint, LENSBRIDGE_BLE_SERVICE_UUID, MdnsDiscoveryAgent, MdnsHostRecord,
 };
 use lensbridge_proto::control::control_envelope::Payload;
 use lensbridge_proto::{
@@ -128,6 +128,9 @@ pub(crate) struct BridgeRuntime {
     liveness_timeout_ms: AtomicU64,
     /// How long `spawn_host_listeners` waits for the fixed ports before using random ones.
     preferred_port_wait_ms: AtomicU64,
+    /// Whether a failed reconnect looks the Mac up over mDNS. Off in unit tests so they never
+    /// browse (and dial) real LensBridge hosts on the developer's network.
+    mdns_reconnect_fallback: AtomicBool,
     /// Test hook: stop sending keepalives to simulate a peer that went silent.
     #[cfg(test)]
     suppress_heartbeats: AtomicBool,
@@ -197,6 +200,7 @@ impl BridgeRuntime {
             } else {
                 PREFERRED_PORT_BIND_WAIT.as_millis() as u64
             }),
+            mdns_reconnect_fallback: AtomicBool::new(!cfg!(test)),
             #[cfg(test)]
             suppress_heartbeats: AtomicBool::new(false),
         }
@@ -304,14 +308,9 @@ impl BridgeRuntime {
             if let Ok(mut mdns) = MdnsDiscoveryAgent::new() {
                 let fp = guard.identity.public_fingerprint();
                 let name = guard.device_name.clone();
-                let _ = mdns.advertise_host(
-                    &fp,
-                    &name,
-                    &fp,
-                    IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
-                    control_port,
-                    media_udp_port,
-                );
+                // Advertised with every LAN address so a phone whose saved IP went stale can
+                // find this Mac again by its key fingerprint.
+                let _ = mdns.advertise_host(&fp, &name, &fp, control_port, media_udp_port);
                 guard.mdns_agent = Some(mdns);
             }
         }
@@ -1097,6 +1096,40 @@ impl BridgeRuntime {
             .parse()
             .map_err(|e: std::net::AddrParseError| e.to_string())?;
 
+        let first_err = match self.ik_reconnect_to(addr, &host_pub, &android_device_name) {
+            Ok(name) => return Ok(name),
+            Err(e) => e,
+        };
+        if !self.mdns_reconnect_fallback.load(Ordering::Relaxed) {
+            return Err(first_err);
+        }
+        // DHCP may have moved the Mac since pairing. Find it on the LAN by the fingerprint of
+        // the pinned key; the IK handshake below still proves it holds that key.
+        let records = MdnsDiscoveryAgent::new()
+            .and_then(|agent| {
+                let found = agent.browse(MDNS_RECONNECT_BROWSE);
+                agent.shutdown();
+                found
+            })
+            .unwrap_or_default();
+        let fingerprint = lensbridge_crypto::public_key_fingerprint(&host_pub);
+        for alt in mdns_addresses_for_host(&records, &fingerprint, addr) {
+            if let Ok(name) = self.ik_reconnect_to(alt, &host_pub, &android_device_name) {
+                return Ok(name);
+            }
+        }
+        Err(first_err)
+    }
+
+    /// One Noise_IK reconnect attempt to the paired Mac at `addr`.
+    fn ik_reconnect_to(
+        self: &Arc<Self>,
+        addr: SocketAddr,
+        host_pub: &[u8; 32],
+        android_device_name: &str,
+    ) -> Result<String, String> {
+        let android_device_name = android_device_name.to_string();
+        let host_pub = *host_pub;
         let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
             .map_err(|e| format!("failed to connect to paired host {addr}: {e}"))?;
         let _ = stream.set_nodelay(true);
@@ -2043,6 +2076,27 @@ fn map_frame_pts_to_mac_ns(
     clk.map_capture_pts_us_to_mac_ns(frame.capture_pts_us, now_ns, frame.clock_discontinuity)
 }
 
+/// How long a failed reconnect browses mDNS for the paired Mac.
+const MDNS_RECONNECT_BROWSE: Duration = Duration::from_millis(1_500);
+
+/// Control addresses at which mDNS found the host with `fingerprint`, excluding `already_tried`.
+fn mdns_addresses_for_host(
+    records: &[MdnsHostRecord],
+    fingerprint: &str,
+    already_tried: SocketAddr,
+) -> Vec<SocketAddr> {
+    records
+        .iter()
+        .filter(|r| r.fingerprint == fingerprint)
+        .flat_map(|r| {
+            r.ipv4
+                .iter()
+                .map(move |ip| SocketAddr::new(IpAddr::V4(*ip), r.control_port))
+        })
+        .filter(|a| *a != already_tried)
+        .collect()
+}
+
 /// Queues `env` for the control writer thread and wakes it immediately.
 fn push_control(g: &mut RuntimeInner, env: ControlEnvelope) {
     g.control_tx_queue.push_back(env);
@@ -2412,6 +2466,59 @@ mod tests {
         assert!(stranger
             .connect_paired_host("127.0.0.1".into(), port, mac_pub, "Stranger".into())
             .is_err());
+    }
+
+    #[test]
+    fn mdns_fallback_offers_only_the_pinned_hosts_other_addresses() {
+        let rec = |fp: &str, ips: &[&str], port: u16| MdnsHostRecord {
+            instance: fp.into(),
+            display_name: "Mac".into(),
+            fingerprint: fp.into(),
+            ipv4: ips.iter().map(|ip| ip.parse().unwrap()).collect(),
+            control_port: port,
+            media_udp_port: port + 1,
+        };
+        let records = vec![
+            rec("0badc0de", &["192.168.1.50"], 55501),
+            rec("a1b2c3d4", &["10.0.0.9", "192.168.1.42"], 55501),
+        ];
+        let tried: SocketAddr = "192.168.1.42:55501".parse().unwrap();
+        assert_eq!(
+            mdns_addresses_for_host(&records, "a1b2c3d4", tried),
+            vec!["10.0.0.9:55501".parse::<SocketAddr>().unwrap()],
+        );
+        assert!(mdns_addresses_for_host(&records, "ffffffff", tried).is_empty());
+    }
+
+    /// Uses real multicast, so not part of the default run:
+    /// `cargo test -p lensbridge-ffi -- --ignored`.
+    #[test]
+    #[ignore]
+    fn reconnect_finds_a_mac_whose_saved_address_went_stale_via_mdns() {
+        let (mac, phone) = paired_pair("Mdns");
+        pair(&mac, &phone);
+        let mac_pub = mac.inner.lock().unwrap().identity.public_key_b64();
+        phone.disconnect_peer();
+        thread::sleep(Duration::from_millis(100));
+
+        // Nothing listens on the saved port any more (e.g. the Mac's address changed).
+        let stale = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stale_port = stale.local_addr().unwrap().port();
+        drop(stale);
+
+        assert!(phone
+            .connect_paired_host("127.0.0.1".into(), stale_port, mac_pub.clone(), "Phone".into())
+            .is_err(), "without the fallback the stale address fails");
+
+        phone.mdns_reconnect_fallback.store(true, Ordering::Relaxed);
+        phone
+            .connect_paired_host("127.0.0.1".into(), stale_port, mac_pub, "Phone".into())
+            .expect("found over mDNS by the pinned key's fingerprint");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !is_streaming(&mac) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(is_streaming(&mac), "mac phase {}", mac.snapshot_status().phase);
     }
 
     /// Relays one phone connection to the Mac, recording Mac->phone bytes. With `tamper`,
