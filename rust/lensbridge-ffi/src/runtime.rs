@@ -30,6 +30,7 @@ use lensbridge_proto::{
     try_decode_framed_envelope,
 };
 use lensbridge_transport::audio::{
+    AudioLossRecovery, AudioPlayout, PlayoutTick,
     LowLatencyOpusDecoder, LowLatencyOpusEncoder, OPUS_FRAME_SAMPLES_PER_CH,
 };
 use lensbridge_transport::bitstream::{BitstreamConverter, unpack_video_access_unit};
@@ -46,7 +47,9 @@ use crate::api::{
     FfiAndroidHardwareCommand, FfiDiscoveredPeer, FfiIdentityBundle, FfiQrPairingTicket,
     FfiSessionStatus,
 };
-use crate::c_media::{dispatch_video_frame_to_native_sink, write_decoded_audio_to_shm};
+use crate::c_media::{
+    dispatch_video_frame_to_native_sink, set_audio_shm_stream_active, write_decoded_audio_to_shm,
+};
 
 /// Returns the singleton process-wide [`BridgeRuntime`].
 pub(crate) fn global_runtime() -> &'static Arc<BridgeRuntime> {
@@ -168,10 +171,34 @@ pub(crate) struct BridgeRuntime {
     adb_reverse_enabled: AtomicBool,
     /// Mac: media datagrams received through the USB tunnel (for tests and diagnostics).
     tunnel_datagrams_received: AtomicU64,
+    /// Mac: received audio, from loss recovery to the Mac-clocked virtual mic playout.
+    audio_rx: Mutex<MacAudioRx>,
     /// Test hook: stop sending keepalives to simulate a peer that went silent.
     #[cfg(test)]
     suppress_heartbeats: AtomicBool,
 }
+
+/// The Mac's received-audio state: FEC/PLC across lost frames, then the drift buffer the
+/// playout clock drains into the virtual microphone.
+struct MacAudioRx {
+    recovery: AudioLossRecovery,
+    playout: AudioPlayout,
+    /// 20 ms blocks handed to the playout (received, FEC-rebuilt or concealed).
+    blocks_received: u64,
+}
+
+impl MacAudioRx {
+    fn new() -> Self {
+        Self {
+            recovery: AudioLossRecovery::new(),
+            playout: AudioPlayout::new(1, AUDIO_IDLE_AFTER),
+            blocks_received: 0,
+        }
+    }
+}
+
+/// Silence after which the virtual microphone is marked inactive.
+const AUDIO_IDLE_AFTER: Duration = Duration::from_millis(500);
 
 /// Control protocol spoken by this build. Version 2 encrypts every envelope after the Noise
 /// handshake ([`crate::secure_control`]); version-1 peers sent them in plaintext.
@@ -242,6 +269,7 @@ impl BridgeRuntime {
             media_tunnel_enabled: AtomicBool::new(!cfg!(test)),
             adb_reverse_enabled: AtomicBool::new(!cfg!(test)),
             tunnel_datagrams_received: AtomicU64::new(0),
+            audio_rx: Mutex::new(MacAudioRx::new()),
             #[cfg(test)]
             suppress_heartbeats: AtomicBool::new(false),
         }
@@ -441,6 +469,12 @@ impl BridgeRuntime {
             })
             .map_err(|e| e.to_string())?;
 
+        let rt_audio = Arc::clone(self);
+        thread::Builder::new()
+            .name("lensbridge-audio-playout".into())
+            .spawn(move || rt_audio.run_audio_playout_clock())
+            .map_err(|e| e.to_string())?;
+
         let rt_adb = Arc::clone(self);
         thread::Builder::new()
             .name("lensbridge-adb-reverse".into())
@@ -448,6 +482,33 @@ impl BridgeRuntime {
             .map_err(|e| e.to_string())?;
 
         Ok(())
+    }
+
+    /// Mac: writes exactly one 20 ms block of received audio to the virtual microphone every
+    /// 20 ms of host time. The HAL driver reads on the same clock, so its buffering stays put
+    /// while the drift buffer absorbs the phone's clock drift and network jitter.
+    fn run_audio_playout_clock(&self) {
+        let period = Duration::from_millis(20);
+        let mut next = Instant::now() + period;
+        loop {
+            let now = Instant::now();
+            if next > now {
+                thread::sleep(next - now);
+            } else if now - next > period * 5 {
+                // Asleep or stalled: resynchronise rather than burst-writing to catch up.
+                next = now;
+            }
+            next += period;
+            let tick = self.audio_rx.lock().expect("audio rx mutex").playout.tick(Instant::now());
+            match tick {
+                PlayoutTick::Play(block) => {
+                    write_decoded_audio_to_shm(&block, host_clock_ns());
+                    set_audio_shm_stream_active(true);
+                }
+                PlayoutTick::Stopped => set_audio_shm_stream_active(false),
+                PlayoutTick::Idle => {}
+            }
+        }
     }
 
     /// Feeds one sealed media datagram (from UDP or the USB tunnel) to the reassembler.
@@ -721,6 +782,8 @@ impl BridgeRuntime {
                 LowLatencyOpusDecoder::new(1).map_err(|e| e.to_string())?,
             ));
         }
+        // Audio frame ids restart with the session; keep buffered audio, drop the old position.
+        self.audio_rx.lock().expect("audio rx mutex").recovery.reset();
 
         if is_xxpsk3_pairing {
             let ack = ControlEnvelope {
@@ -1072,8 +1135,12 @@ impl BridgeRuntime {
                     }
                 }
                 StreamId::Audio => {
-                    if let Ok(pcm) = opus_dec.decode_20ms_f32(&frame.payload) {
-                        write_decoded_audio_to_shm(&pcm, mapped_ns);
+                    // Played out by `run_audio_playout_clock` at the Mac's own pace.
+                    let mut audio = self.audio_rx.lock().expect("audio rx mutex");
+                    let now = Instant::now();
+                    for pcm in audio.recovery.decode(opus_dec, frame.frame_id, &frame.payload) {
+                        audio.playout.push(&pcm, now);
+                        audio.blocks_received += 1;
                     }
                 }
             }
@@ -2709,6 +2776,41 @@ mod tests {
         assert!(!mac.snapshot_status().stationary_mount_active);
 
         assert!(mac.ingest_ble_proximity(b"not json").is_err());
+    }
+
+    fn mac_audio_blocks(mac: &BridgeRuntime) -> u64 {
+        mac.audio_rx.lock().unwrap().blocks_received
+    }
+
+    fn wait_for_audio_blocks(mac: &BridgeRuntime, at_least: u64) -> u64 {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while mac_audio_blocks(mac) < at_least && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        mac_audio_blocks(mac)
+    }
+
+    #[test]
+    fn mac_plays_audio_from_a_new_session_whose_frame_ids_restart() {
+        let (mac, phone) = paired_pair("Audio");
+        pair(&mac, &phone);
+        for _ in 0..60 {
+            phone.push_android_audio_f32(&[0.05f32; 960], 1_000).unwrap();
+        }
+        assert_eq!(wait_for_audio_blocks(&mac, 60), 60);
+
+        // Reconnect: the phone's audio frame ids start from 0 again.
+        let mac_pub = mac.inner.lock().unwrap().identity.public_key_b64();
+        let port = mac.inner.lock().unwrap().control_port;
+        phone.disconnect_peer();
+        thread::sleep(Duration::from_millis(100));
+        phone
+            .connect_paired_host("127.0.0.1".into(), port, mac_pub, "Phone".into())
+            .unwrap();
+        for _ in 0..5 {
+            phone.push_android_audio_f32(&[0.05f32; 960], 1_000).unwrap();
+        }
+        assert_eq!(wait_for_audio_blocks(&mac, 65), 65, "new session's audio is played");
     }
 
     fn small_hevc_idr() -> Vec<u8> {

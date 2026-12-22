@@ -7,6 +7,8 @@ use std::sync::atomic::Ordering;
 
 use opus_pure::{Application, MAX_PACKET_BYTES, OpusDecoder, OpusEncoder, Signal};
 
+use std::time::{Duration, Instant};
+
 use crate::TransportError;
 
 /// Standard CoreAudio / Android AAudio sample rate (`48_000` Hz).
@@ -107,6 +109,11 @@ impl LowLatencyOpusDecoder {
         Ok(out)
     }
 
+    /// Synthesizes a stand-in for a lost 20 ms frame (Opus packet-loss concealment).
+    pub fn conceal_lost_frame(&mut self) -> Result<Vec<f32>, TransportError> {
+        self.decode_20ms_f32(&[])
+    }
+
     /// Reconstructs a single lost 20 ms frame using the *next* packet's in-band SILK/Hybrid LBRR FEC.
     pub fn decode_lost_frame_fec(&mut self, next_opus_packet: &[u8]) -> Result<Vec<f32>, TransportError> {
         let mut out = vec![0.0f32; OPUS_FRAME_SAMPLES_PER_CH * self.channels];
@@ -155,14 +162,17 @@ impl DriftCompensatedAudioBuffer {
         if samples.is_empty() || samples.len() % self.channels != 0 {
             return;
         }
+        // Playback takes whole 20 ms blocks, so the bands are in blocks: keep at least one
+        // block queued when a packet arrives (slack for one late packet) and at most two.
+        // Each push corrects by one frame, which tracks up to ~1000 ppm of crystal drift.
         let current_frames = self.buffered_frames();
-        if current_frames > self.target_frames + OPUS_FRAME_SAMPLES_PER_CH {
+        if current_frames > self.target_frames {
             // Buffer running hot (Android crystal slightly faster than Mac): drop 1 frame cleanly.
             if samples.len() > self.channels {
                 self.queue.extend_from_slice(&samples[self.channels..]);
                 self.stats_drift_drops += 1;
             }
-        } else if current_frames < OPUS_FRAME_SAMPLES_PER_CH / 2 {
+        } else if current_frames < OPUS_FRAME_SAMPLES_PER_CH {
             // Buffer running dry (Android crystal slightly slower than Mac): duplicate/interpolate 1 frame.
             self.queue.extend_from_slice(&samples[..self.channels]);
             self.queue.extend_from_slice(samples);
@@ -188,6 +198,150 @@ impl DriftCompensatedAudioBuffer {
             out[available..].fill(0.0);
         }
         self.queue.drain(0..available);
+    }
+}
+
+/// Longest run of lost audio frames worth concealing (100 ms). Beyond that concealment only
+/// smears, so playback resumes cleanly from the next packet instead.
+pub const MAX_CONCEALED_AUDIO_FRAMES: u32 = 5;
+
+/// A frame further behind than this (1 s) means the sender restarted its frame numbering,
+/// not a late packet.
+const MAX_LATE_AUDIO_FRAMES: u32 = 50;
+
+/// Turns the audio frames the Mac receives, in arrival order, into gap-free 20 ms PCM: a lost
+/// frame right before an arrival is rebuilt from that packet's in-band FEC, earlier lost frames
+/// are concealed, and late or duplicate frames are dropped.
+#[derive(Debug, Default)]
+pub struct AudioLossRecovery {
+    next_frame_id: Option<u32>,
+    pub stats_fec_recovered: u64,
+    pub stats_concealed: u64,
+}
+
+impl AudioLossRecovery {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Forgets stream position, e.g. for a new session whose frame ids restart.
+    pub fn reset(&mut self) {
+        self.next_frame_id = None;
+    }
+
+    /// Decodes audio frame `frame_id`, preceded by recovered audio for any frames lost since
+    /// the previous one. Returns the PCM blocks to play, oldest first.
+    pub fn decode(
+        &mut self,
+        decoder: &mut LowLatencyOpusDecoder,
+        frame_id: u32,
+        packet: &[u8],
+    ) -> Vec<Vec<f32>> {
+        let mut out = Vec::new();
+        if let Some(expected) = self.next_frame_id {
+            let ahead = frame_id.wrapping_sub(expected);
+            let behind = expected.wrapping_sub(frame_id);
+            if ahead >= u32::MAX / 2 && behind <= MAX_LATE_AUDIO_FRAMES {
+                // Late or duplicate: its slot was already played (or concealed).
+                return out;
+            }
+            if ahead > 0 && ahead <= MAX_CONCEALED_AUDIO_FRAMES {
+                for _ in 1..ahead {
+                    if let Ok(pcm) = decoder.conceal_lost_frame() {
+                        self.stats_concealed += 1;
+                        out.push(pcm);
+                    }
+                }
+                if let Ok(pcm) = decoder.decode_lost_frame_fec(packet) {
+                    self.stats_fec_recovered += 1;
+                    out.push(pcm);
+                }
+            }
+        }
+        if let Ok(pcm) = decoder.decode_20ms_f32(packet) {
+            out.push(pcm);
+        }
+        self.next_frame_id = Some(frame_id.wrapping_add(1));
+        out
+    }
+}
+
+/// What the Mac's playout clock should do on one 20 ms tick.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlayoutTick {
+    /// No audio has arrived yet (or the stream already went idle): nothing to do.
+    Idle,
+    /// Write these samples (one 20 ms block, zero-filled on underrun) to the virtual mic.
+    Play(Vec<f32>),
+    /// Audio stopped arriving: mark the virtual mic inactive (once).
+    Stopped,
+}
+
+/// Bridges the phone's audio clock to the Mac's: network audio goes into a
+/// [`DriftCompensatedAudioBuffer`], and a Mac-clocked caller takes exactly one 20 ms block
+/// per tick, so the virtual mic's buffering stays bounded however the two crystals drift.
+pub struct AudioPlayout {
+    buffer: DriftCompensatedAudioBuffer,
+    channels: usize,
+    last_push: Option<Instant>,
+    idle_after: Duration,
+    /// Playing (as opposed to filling up to [`PLAYOUT_PREROLL_FRAMES`]).
+    primed: bool,
+}
+
+/// Audio buffered before playback starts (40 ms, the drift buffer's centre). Starting from
+/// empty would leave no slack, and every late packet would become a dropout.
+pub const PLAYOUT_PREROLL_FRAMES: usize = OPUS_FRAME_SAMPLES_PER_CH * 2;
+
+impl AudioPlayout {
+    /// `idle_after`: silence after which the stream counts as stopped.
+    pub fn new(channels: usize, idle_after: Duration) -> Self {
+        Self {
+            buffer: DriftCompensatedAudioBuffer::new(channels),
+            channels: channels.clamp(1, 2),
+            last_push: None,
+            idle_after,
+            primed: false,
+        }
+    }
+
+    pub fn push(&mut self, pcm: &[f32], now: Instant) {
+        self.buffer.push_interleaved(pcm);
+        self.last_push = Some(now);
+    }
+
+    pub fn buffered_frames(&self) -> usize {
+        self.buffer.buffered_frames()
+    }
+
+    pub fn drift_stats(&self) -> (u64, u64) {
+        (self.buffer.stats_drift_insertions, self.buffer.stats_drift_drops)
+    }
+
+    pub fn tick(&mut self, now: Instant) -> PlayoutTick {
+        let Some(last) = self.last_push else {
+            return PlayoutTick::Idle;
+        };
+        if now.saturating_duration_since(last) >= self.idle_after {
+            self.last_push = None;
+            self.primed = false;
+            self.buffer = DriftCompensatedAudioBuffer::new(self.channels);
+            return PlayoutTick::Stopped;
+        }
+        let mut block = vec![0.0f32; OPUS_FRAME_SAMPLES_PER_CH * self.channels];
+        if !self.primed && self.buffer.buffered_frames() >= PLAYOUT_PREROLL_FRAMES {
+            self.primed = true;
+        }
+        if self.primed {
+            if self.buffer.buffered_frames() < OPUS_FRAME_SAMPLES_PER_CH {
+                // Ran dry (a long network stall): play silence and refill to the preroll
+                // rather than stuttering through partial blocks.
+                self.primed = false;
+            } else {
+                self.buffer.pop_interleaved(&mut block);
+            }
+        }
+        PlayoutTick::Play(block)
     }
 }
 
@@ -256,7 +410,8 @@ impl PosixAudioShmWriter {
             (*region)
                 .capacity_frames
                 .store((AUDIO_SHM_RING_SAMPLES / ch) as u32, Ordering::Relaxed);
-            (*region).stream_active.store(1, Ordering::Relaxed);
+            // Inactive until the playout clock writes real audio.
+            (*region).stream_active.store(0, Ordering::Relaxed);
             (*region).magic.store(AUDIO_SHM_MAGIC, Ordering::Release);
 
             Ok(Self {
@@ -293,6 +448,15 @@ impl PosixAudioShmWriter {
             region
                 .write_frames_total
                 .store(cur_total + (frames_to_write as u64), Ordering::Release);
+        }
+    }
+
+    /// Tells the HAL driver whether live audio is flowing; when not, it plays silence.
+    pub fn set_stream_active(&mut self, active: bool) {
+        unsafe {
+            (*self.ptr)
+                .stream_active
+                .store(u32::from(active), Ordering::Release);
         }
     }
 
@@ -333,5 +497,119 @@ impl Drop for PosixAudioShmWriter {
                 libc::shm_unlink(self.shm_name_c.as_ptr());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tone_packets(n: usize) -> Vec<Vec<u8>> {
+        let mut enc = LowLatencyOpusEncoder::new(1, 64_000).unwrap();
+        (0..n)
+            .map(|i| {
+                let pcm: Vec<f32> = (0..OPUS_FRAME_SAMPLES_PER_CH)
+                    .map(|t| {
+                        let t = (i * OPUS_FRAME_SAMPLES_PER_CH + t) as f32 / 48_000.0;
+                        0.3 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                    })
+                    .collect();
+                enc.encode_20ms_f32(&pcm).unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn lost_audio_frames_are_rebuilt_so_playback_has_no_gaps() {
+        let packets = tone_packets(12);
+        let mut dec = LowLatencyOpusDecoder::new(1).unwrap();
+        let mut rec = AudioLossRecovery::new();
+        let mut blocks = 0;
+        // Frames 3 and 6, 7, 8 are lost on the network.
+        for id in [0u32, 1, 2, 4, 5, 9, 10, 11] {
+            let out = rec.decode(&mut dec, id, &packets[id as usize]);
+            assert!(out.iter().all(|b| b.len() == OPUS_FRAME_SAMPLES_PER_CH));
+            blocks += out.len();
+        }
+        assert_eq!(blocks, 12, "one 20 ms block for every frame sent");
+        assert_eq!(rec.stats_fec_recovered, 2, "frames 3 and 8 from the next packet's FEC");
+        assert_eq!(rec.stats_concealed, 2, "frames 6 and 7 concealed");
+    }
+
+    #[test]
+    fn late_duplicate_and_long_gaps_do_not_add_audio() {
+        let packets = tone_packets(40);
+        let mut dec = LowLatencyOpusDecoder::new(1).unwrap();
+        let mut rec = AudioLossRecovery::new();
+        assert_eq!(rec.decode(&mut dec, 0, &packets[0]).len(), 1);
+        assert_eq!(rec.decode(&mut dec, 1, &packets[1]).len(), 1);
+        assert!(rec.decode(&mut dec, 1, &packets[1]).is_empty(), "duplicate");
+        assert!(rec.decode(&mut dec, 0, &packets[0]).is_empty(), "late");
+        // A 2 s outage is not concealed: playback resumes from the next packet.
+        assert_eq!(rec.decode(&mut dec, 100, &packets[39]).len(), 1);
+        // A sender that restarts numbering (new session) is followed, not ignored.
+        assert_eq!(rec.decode(&mut dec, 3, &packets[3]).len(), 1);
+        assert_eq!(rec.decode(&mut dec, 4, &packets[4]).len(), 1);
+        // Wraps around the 32-bit frame counter.
+        rec.next_frame_id = Some(u32::MAX);
+        assert_eq!(rec.decode(&mut dec, 0, &packets[2]).len(), 2, "FEC for u32::MAX + frame 0");
+    }
+
+    /// Simulates `minutes` of a phone clock `ppm` faster (or slower) than the Mac's: 20 ms
+    /// blocks arrive on the phone's schedule, the Mac takes one per 20 ms of its own clock.
+    /// Returns (underrun blocks, buffer jumps), counting a jump whenever buffering changes by
+    /// more than a few frames in one tick, i.e. an audible skip rather than a 1-frame slip.
+    fn simulate_drift(ppm: f64, minutes: u64) -> (u64, u64) {
+        let start = Instant::now();
+        let mut playout = AudioPlayout::new(1, Duration::from_secs(1));
+        let phone_period_us = 20_000.0 / (1.0 + ppm / 1e6);
+        let (mut next_push_us, mut underruns, mut jumps) = (0.0f64, 0u64, 0u64);
+        let mut prev_after_tick: Option<usize> = None;
+        for tick in 0..minutes * 60 * 50 {
+            let now_us = tick * 20_000;
+            let mut pushed = 0;
+            while next_push_us <= now_us as f64 {
+                let at = start + Duration::from_micros(next_push_us as u64);
+                playout.push(&[0.1f32; OPUS_FRAME_SAMPLES_PER_CH], at);
+                next_push_us += phone_period_us;
+                pushed += OPUS_FRAME_SAMPLES_PER_CH;
+            }
+            match playout.tick(start + Duration::from_micros(now_us)) {
+                PlayoutTick::Play(block) => {
+                    if tick > 50 && block.iter().any(|s| *s == 0.0) {
+                        underruns += 1;
+                    }
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+            let after = playout.buffered_frames();
+            if let Some(prev) = prev_after_tick {
+                let expected = (prev + pushed).saturating_sub(OPUS_FRAME_SAMPLES_PER_CH);
+                if tick > 50 && after.abs_diff(expected) > 4 {
+                    jumps += 1;
+                }
+            }
+            prev_after_tick = Some(after);
+        }
+        (underruns, jumps)
+    }
+
+    #[test]
+    fn playout_absorbs_clock_drift_without_skips_or_dropouts() {
+        // 300 ppm is 180 ms over 10 minutes: far more than the buffer holds.
+        for ppm in [-300.0, 300.0] {
+            assert_eq!(simulate_drift(ppm, 10), (0, 0), "{ppm} ppm: (underruns, jumps)");
+        }
+    }
+
+    #[test]
+    fn playout_waits_for_audio_and_reports_when_it_stops() {
+        let t0 = Instant::now();
+        let mut playout = AudioPlayout::new(1, Duration::from_millis(500));
+        assert_eq!(playout.tick(t0), PlayoutTick::Idle);
+        playout.push(&[0.2f32; OPUS_FRAME_SAMPLES_PER_CH], t0);
+        assert!(matches!(playout.tick(t0 + Duration::from_millis(20)), PlayoutTick::Play(_)));
+        assert_eq!(playout.tick(t0 + Duration::from_millis(600)), PlayoutTick::Stopped);
+        assert_eq!(playout.tick(t0 + Duration::from_millis(620)), PlayoutTick::Idle);
     }
 }

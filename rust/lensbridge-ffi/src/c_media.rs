@@ -131,6 +131,21 @@ pub(crate) fn write_decoded_audio_to_shm(interleaved_pcm: &[f32], host_time_ns: 
     }
 }
 
+/// Tells the virtual microphone whether live audio is flowing (it plays silence when not).
+pub(crate) fn set_audio_shm_stream_active(active: bool) {
+    #[cfg(all(unix, not(target_os = "android")))]
+    {
+        let mut guard = audio_shm_slot().lock().expect("audio shm mutex");
+        if let Some(ref mut writer) = *guard {
+            writer.set_stream_active(active);
+        }
+    }
+    #[cfg(not(all(unix, not(target_os = "android"))))]
+    {
+        let _ = active;
+    }
+}
+
 /// Registers the macOS Swift `VideoToolbox` sink callback.
 #[unsafe(no_mangle)]
 pub extern "C" fn lensbridge_register_video_sink(
