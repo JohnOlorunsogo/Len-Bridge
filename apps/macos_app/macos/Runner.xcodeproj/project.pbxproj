@@ -1757,8 +1757,9 @@ fi
 DRIVER_DEST="$BUILT_PRODUCTS_DIR/$CONTENTS_FOLDER_PATH/Resources/LensBridgeAudio.driver"
 mkdir -p "$DRIVER_DEST/Contents/MacOS"
 cp "$PROJECT_DIR/AudioDriver/Info.plist" "$DRIVER_DEST/Contents/Info.plist"
+# Universal: coreaudiod on an Intel Mac cannot load an arm64-only plug-in.
 xcrun clang -std=c11 -O2 -bundle \
-  -target arm64-apple-macos13.0 \
+  -arch arm64 -arch x86_64 -mmacosx-version-min=13.0 \
   -framework CoreAudio -framework CoreFoundation \
   "$PROJECT_DIR/AudioDriver/LensBridgeAudio.c" \
   -o "$DRIVER_DEST/Contents/MacOS/LensBridgeAudio"

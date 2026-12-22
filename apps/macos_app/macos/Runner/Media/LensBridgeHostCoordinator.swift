@@ -402,7 +402,9 @@ final class LensBridgeHostCoordinator: NSObject, OSSystemExtensionRequestDelegat
       "rm -rf '/Library/Audio/Plug-Ins/HAL/LensBridgeAudio.driver' && "
       + "ditto '\(escapedSrc)' '/Library/Audio/Plug-Ins/HAL/LensBridgeAudio.driver' && "
       + "chown -R root:wheel '/Library/Audio/Plug-Ins/HAL/LensBridgeAudio.driver' && "
-      + "killall -9 coreaudiod || true"
+      // Restart coreaudiod so it loads the plug-in: via launchd first; plain SIGTERM (launchd
+      // restarts it) where SIP refuses the kickstart. Never SIGKILL the audio server.
+      + "(launchctl kickstart -k system/com.apple.audio.coreaudiod || killall coreaudiod || true)"
     let appleScriptSource =
       "do shell script \"\(shellCmd.replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges"
 
