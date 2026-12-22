@@ -11,6 +11,7 @@ final class LensBridgeSourceStreamSource: NSObject, CMIOExtensionStreamSource {
   let formats: [CMIOExtensionStreamFormat]
   private weak var deviceSource: LensBridgeDeviceSource?
 
+  // All mutable state below is only touched on `queue`; the standby timer runs on it too.
   private let queue = DispatchQueue(label: "com.tekskillz.lensbridge.cmio.source")
   private var activeFormatIndex: Int = 0
   private var streamingClients: Int = 0
@@ -45,20 +46,26 @@ final class LensBridgeSourceStreamSource: NSObject, CMIOExtensionStreamSource {
     forProperties properties: Set<CMIOExtensionProperty>
   ) throws -> CMIOExtensionStreamProperties {
     let props = CMIOExtensionStreamProperties(dictionary: [:])
+    let formatIndex = queue.sync { activeFormatIndex }
     if properties.contains(.streamActiveFormatIndex) {
-      props.activeFormatIndex = activeFormatIndex
+      props.activeFormatIndex = formatIndex
     }
     if properties.contains(.streamFrameDuration) {
-      props.frameDuration = formats[activeFormatIndex].minFrameDuration
+      props.frameDuration = formats[formatIndex].minFrameDuration
     }
     return props
   }
 
   func setStreamProperties(_ streamProperties: CMIOExtensionStreamProperties) throws {
     if let idx = streamProperties.activeFormatIndex, idx >= 0 && idx < formats.count {
-      activeFormatIndex = idx
-      cachedStandbyBuffer = nil
-      deviceSource?.updateConsumerDemand(delta: 0, formatSummary: currentFormatSummary())
+      // The standby timer reads both fields on `queue`; changing them here without it could
+      // hand the consumer a slate of the old size.
+      let summary: String = queue.sync {
+        activeFormatIndex = idx
+        cachedStandbyBuffer = nil
+        return currentFormatSummaryLocked()
+      }
+      deviceSource?.updateConsumerDemand(delta: 0, formatSummary: summary)
     }
   }
 
@@ -67,24 +74,26 @@ final class LensBridgeSourceStreamSource: NSObject, CMIOExtensionStreamSource {
   }
 
   func startStream() throws {
-    queue.sync {
+    let summary: String = queue.sync {
       streamingClients += 1
       if streamingClients == 1 {
         startStandbySlateTimerLocked()
       }
+      return currentFormatSummaryLocked()
     }
-    deviceSource?.updateConsumerDemand(delta: 1, formatSummary: currentFormatSummary())
+    deviceSource?.updateConsumerDemand(delta: 1, formatSummary: summary)
   }
 
   func stopStream() throws {
-    queue.sync {
+    let summary: String = queue.sync {
       streamingClients = max(0, streamingClients - 1)
       if streamingClients == 0 {
         standbyTimer?.cancel()
         standbyTimer = nil
       }
+      return currentFormatSummaryLocked()
     }
-    deviceSource?.updateConsumerDemand(delta: -1, formatSummary: currentFormatSummary())
+    deviceSource?.updateConsumerDemand(delta: -1, formatSummary: summary)
   }
 
   func enqueueLiveSampleBuffer(_ sampleBuffer: CMSampleBuffer, hostTimeNs: UInt64) {
@@ -100,7 +109,7 @@ final class LensBridgeSourceStreamSource: NSObject, CMIOExtensionStreamSource {
     }
   }
 
-  private func currentFormatSummary() -> String {
+  private func currentFormatSummaryLocked() -> String {
     let fmt = formats[activeFormatIndex]
     let dims = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
     let fps = max(1, Int(round(Double(fmt.minFrameDuration.timescale) / Double(max(1, fmt.minFrameDuration.value)))))

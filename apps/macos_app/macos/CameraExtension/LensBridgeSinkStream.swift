@@ -11,10 +11,14 @@ final class LensBridgeSinkStreamSource: NSObject, CMIOExtensionStreamSource {
   let formats: [CMIOExtensionStreamFormat]
   private weak var deviceSource: LensBridgeDeviceSource?
 
+  // All mutable state below is only touched on `sinkQueue`.
   private let sinkQueue = DispatchQueue(label: "com.tekskillz.lensbridge.cmio.sink")
   private var activeFormatIndex: Int = 0
   private var activeClient: CMIOExtensionClient?
   private var isConsuming: Bool = false
+  /// Identifies the one consume loop allowed to run. Each restart bumps it, so a loop started
+  /// for an earlier client or an earlier start stops at its next step instead of running twice.
+  private var loopGeneration: UInt64 = 0
 
   init(
     localizedName: String,
@@ -47,11 +51,12 @@ final class LensBridgeSinkStreamSource: NSObject, CMIOExtensionStreamSource {
     forProperties properties: Set<CMIOExtensionProperty>
   ) throws -> CMIOExtensionStreamProperties {
     let props = CMIOExtensionStreamProperties(dictionary: [:])
+    let formatIndex = sinkQueue.sync { activeFormatIndex }
     if properties.contains(.streamActiveFormatIndex) {
-      props.activeFormatIndex = activeFormatIndex
+      props.activeFormatIndex = formatIndex
     }
     if properties.contains(.streamFrameDuration) {
-      props.frameDuration = formats[activeFormatIndex].minFrameDuration
+      props.frameDuration = formats[formatIndex].minFrameDuration
     }
     if properties.contains(.streamSinkBufferQueueSize) {
       props.sinkBufferQueueSize = 2
@@ -64,7 +69,7 @@ final class LensBridgeSinkStreamSource: NSObject, CMIOExtensionStreamSource {
 
   func setStreamProperties(_ streamProperties: CMIOExtensionStreamProperties) throws {
     if let idx = streamProperties.activeFormatIndex, idx >= 0 && idx < formats.count {
-      activeFormatIndex = idx
+      sinkQueue.sync { activeFormatIndex = idx }
     }
   }
 
@@ -88,15 +93,21 @@ final class LensBridgeSinkStreamSource: NSObject, CMIOExtensionStreamSource {
     }
     sinkQueue.sync {
       self.activeClient = client
+      // A host app that relaunches while the stream is running authorizes again, and CoreMediaIO
+      // need not call startStream() a second time. Move the running loop to the new client;
+      // otherwise the old loop stops at its next step and nothing drains the new host's frames.
+      if self.isConsuming {
+        self.restartConsumeLoopLocked()
+      }
     }
     return true
   }
 
   func startStream() throws {
     sinkQueue.async { [weak self] in
-      guard let self, let client = self.activeClient else { return }
+      guard let self, self.activeClient != nil else { return }
       self.isConsuming = true
-      self.consumeNextBuffer(from: client)
+      self.restartConsumeLoopLocked()
     }
   }
 
@@ -104,16 +115,27 @@ final class LensBridgeSinkStreamSource: NSObject, CMIOExtensionStreamSource {
     sinkQueue.sync {
       self.isConsuming = false
       self.activeClient = nil
+      self.loopGeneration &+= 1
     }
   }
 
-  private func consumeNextBuffer(from client: CMIOExtensionClient) {
-    guard isConsuming else { return }
+  private func restartConsumeLoopLocked() {
+    guard let client = activeClient else { return }
+    loopGeneration &+= 1
+    consumeNextBuffer(from: client, generation: loopGeneration)
+  }
+
+  private func isCurrentLoopLocked(_ generation: UInt64) -> Bool {
+    isConsuming && generation == loopGeneration
+  }
+
+  private func consumeNextBuffer(from client: CMIOExtensionClient, generation: UInt64) {
+    guard isCurrentLoopLocked(generation) else { return }
     stream.consumeSampleBuffer(from: client) {
       [weak self] sampleBuffer, sequenceNumber, discontinuity, hasMoreSampleBuffers, error in
       guard let self else { return }
       self.sinkQueue.async { [weak self] in
-        guard let self, self.isConsuming, self.activeClient === client else { return }
+        guard let self, self.isCurrentLoopLocked(generation) else { return }
 
         if let sampleBuffer, error == nil {
           let hostTimeNs = DispatchTime.now().uptimeNanoseconds
@@ -129,11 +151,10 @@ final class LensBridgeSinkStreamSource: NSObject, CMIOExtensionStreamSource {
         }
 
         if hasMoreSampleBuffers {
-          self.consumeNextBuffer(from: client)
+          self.consumeNextBuffer(from: client, generation: generation)
         } else {
           self.sinkQueue.asyncAfter(deadline: .now() + .milliseconds(2)) { [weak self] in
-            guard let self, self.isConsuming, self.activeClient === client else { return }
-            self.consumeNextBuffer(from: client)
+            self?.consumeNextBuffer(from: client, generation: generation)
           }
         }
       }
