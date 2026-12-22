@@ -113,23 +113,55 @@ objects[idCamExtResourcesPhase] = [
   "runOnlyForDeploymentPostprocessing": "0",
 ]
 
+let teamId = "A94Y64M4JL"
+let hostAppIdentifier = "\(teamId).com.tekskillz.lensbridge"
+
+/// Extracts the XML property list embedded in a CMS-signed provisioning profile.
+func decodeProvisioningProfile(_ raw: Data) -> [String: Any]? {
+  guard let start = raw.range(of: Data("<?xml".utf8)),
+        let end = raw.range(of: Data("</plist>".utf8), in: start.lowerBound..<raw.endIndex)
+  else { return nil }
+  return try? PropertyListSerialization.propertyList(
+    from: raw.subdata(in: start.lowerBound..<end.upperBound),
+    options: [],
+    format: nil
+  ) as? [String: Any]
+}
+
+/// True only for an unexpired macOS profile of our team whose App ID is exactly the host app
+/// and which grants `com.apple.developer.system-extension.install`. Merely mentioning the
+/// bundle id (an iOS profile, an app-group-only profile) is not enough: signing the host with
+/// that restricted entitlement and no matching profile makes AMFI kill the app at launch.
+func isLensBridgeSystemExtensionHostProfile(_ profile: [String: Any]) -> Bool {
+  let platforms = (profile["Platform"] as? [String]) ?? []
+  let teams = (profile["TeamIdentifier"] as? [String]) ?? []
+  let entitlements = (profile["Entitlements"] as? [String: Any]) ?? [:]
+  let expiry = (profile["ExpirationDate"] as? Date) ?? .distantPast
+  return platforms.contains("OSX")
+    && teams.contains(teamId)
+    && (entitlements["com.apple.application-identifier"] as? String) == hostAppIdentifier
+    && (entitlements["com.apple.developer.system-extension.install"] as? Bool) == true
+    && expiry > Date()
+}
+
 func hasLocalLensBridgeProvisioningProfile() -> Bool {
-  let profileDirs = [
-    fm.homeDirectoryForCurrentUser.appendingPathComponent(
-      "Library/Developer/Xcode/UserData/Provisioning Profiles"
-    ),
-    fm.homeDirectoryForCurrentUser.appendingPathComponent(
-      "Library/MobileDevice/Provisioning Profiles"
-    ),
+  let home = URL(fileURLWithPath: NSHomeDirectory())
+  var profileDirs = [
+    home.appendingPathComponent("Library/Developer/Xcode/UserData/Provisioning Profiles"),
+    home.appendingPathComponent("Library/MobileDevice/Provisioning Profiles"),
   ]
+  // Lets a test or CI point the check at its own profiles.
+  if let override = ProcessInfo.processInfo.environment["LENSBRIDGE_PROVISIONING_PROFILE_DIRS"] {
+    profileDirs = override.split(separator: ":").map { URL(fileURLWithPath: String($0)) }
+  }
   for dir in profileDirs {
     guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
       continue
     }
     for file in files where file.pathExtension == "mobileprovision" || file.pathExtension == "provisionprofile" {
       if let raw = try? Data(contentsOf: file),
-         let ascii = String(data: raw, encoding: .isoLatin1),
-         ascii.contains("A94Y64M4JL.com.tekskillz.lensbridge")
+         let profile = decodeProvisioningProfile(raw),
+         isLensBridgeSystemExtensionHostProfile(profile)
       {
         return true
       }
@@ -139,6 +171,17 @@ func hasLocalLensBridgeProvisioningProfile() -> Bool {
 }
 
 let hasProvisionedSysExtProfile = hasLocalLensBridgeProvisioningProfile()
+
+if CommandLine.arguments.contains("--print-signing-mode") {
+  print(hasProvisionedSysExtProfile ? "provisioned" : "unprovisioned")
+  exit(0)
+}
+
+/// Debug builds only carry the system-extension install entitlement once a profile grants it;
+/// otherwise a plain `flutter run` would produce an app that macOS refuses to launch.
+let debugHostEntitlements = hasProvisionedSysExtProfile
+  ? "Runner/DebugSystemExtension.entitlements"
+  : "Runner/DebugProfile.entitlements"
 
 func makeCamExtBuildSettings(isDebug: Bool) -> [String: Any] {
   let useAutoSigning = !isDebug || hasProvisionedSysExtProfile
@@ -359,6 +402,11 @@ for (objId, rawObj) in objects {
   if (bs["ASSETCATALOG_COMPILER_APPICON_NAME"] as? String) == "AppIcon" {
     let cfgName = (cfg["name"] as? String) ?? "Debug"
     let useAutoSigning = (cfgName == "Release") || hasProvisionedSysExtProfile
+    if cfgName == "Debug" {
+      bs["CODE_SIGN_ENTITLEMENTS"] = debugHostEntitlements
+    }
+    // Builds are signed for development; notarize_release.sh re-signs with Developer ID and
+    // embeds the matching Developer ID profiles.
     bs["CODE_SIGN_IDENTITY"] = "Apple Development"
     bs["CODE_SIGN_STYLE"] = useAutoSigning ? "Automatic" : "Manual"
     bs["DEVELOPMENT_TEAM"] = "A94Y64M4JL"
