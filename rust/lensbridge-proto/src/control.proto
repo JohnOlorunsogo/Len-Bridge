@@ -44,6 +44,9 @@ message PairConfirm {
   bytes noise_handshake_msg = 3;
   uint32 udp_media_port = 4;
   uint32 session_tag = 5;
+  // Non-zero when the phone reached the Mac over USB (adb reverse): the Mac's loopback TCP
+  // port that accepts media datagrams, since adb only forwards TCP. 0 = send media over UDP.
+  uint32 media_tunnel_port = 6;
 }
 
 message SessionRekey {

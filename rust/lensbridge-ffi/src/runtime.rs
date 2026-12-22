@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -39,6 +39,7 @@ use lensbridge_transport::pacer::{
 };
 use lensbridge_transport::reassembly::{MediaReassembler, ReassemblerConfig, RecoveryAction};
 use lensbridge_transport::usb_adb::{DEFAULT_LENSBRIDGE_USB_PORT, PureRustAdbClient};
+use lensbridge_transport::usb_aoa::{UsbMuxChannel, encode_usb_mux_frame, try_decode_usb_mux_frame};
 
 use crate::secure_control::{read_next_sealed_envelope, seal_envelope, try_open_envelope};
 use crate::api::{
@@ -53,11 +54,37 @@ pub(crate) fn global_runtime() -> &'static Arc<BridgeRuntime> {
     RT.get_or_init(|| Arc::new(BridgeRuntime::new()))
 }
 
+/// Where the phone sends its sealed media datagrams.
+#[derive(Clone)]
+enum MediaLink {
+    /// UDP straight to the Mac (Wi-Fi).
+    Udp { socket: Arc<UdpSocket>, peer: SocketAddr },
+    /// USB: `adb reverse` only forwards TCP, so datagrams travel as length-prefixed frames on
+    /// one TCP stream to the Mac's tunnel port. They stay AES-GCM sealed exactly as over UDP.
+    Tunnel(Arc<Mutex<TcpStream>>),
+}
+
+impl MediaLink {
+    fn send(&self, datagram: &[u8]) {
+        match self {
+            MediaLink::Udp { socket, peer } => {
+                let _ = socket.send_to(datagram, *peer);
+            }
+            MediaLink::Tunnel(stream) => {
+                if let Ok(frame) = encode_usb_mux_frame(UsbMuxChannel::Media, datagram) {
+                    if let Ok(mut stream) = stream.lock() {
+                        let _ = stream.write_all(&frame);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[allow(dead_code)]
 struct ActiveSenderMedia {
-    peer_udp_addr: SocketAddr,
     /// Shared so datagrams are sent (and paced) after `sender_media` is unlocked.
-    udp_socket: Arc<UdpSocket>,
+    link: MediaLink,
     hevc_converter: BitstreamConverter,
     avc_converter: BitstreamConverter,
     opus_encoder: LowLatencyOpusEncoder,
@@ -131,6 +158,16 @@ pub(crate) struct BridgeRuntime {
     /// Whether a failed reconnect looks the Mac up over mDNS. Off in unit tests so they never
     /// browse (and dial) real LensBridge hosts on the developer's network.
     mdns_reconnect_fallback: AtomicBool,
+    /// Mac: loopback TCP port accepting tunnelled media from USB phones (0 until bound).
+    media_tunnel_port: AtomicU16,
+    /// Mac: whether phones that connect over loopback are told to tunnel media. Off in unit
+    /// tests, whose phones also connect over loopback but exercise the UDP path.
+    media_tunnel_enabled: AtomicBool,
+    /// Mac: whether to install `adb reverse` for attached phones. Off in unit tests so they
+    /// never touch a developer's real ADB server or phone.
+    adb_reverse_enabled: AtomicBool,
+    /// Mac: media datagrams received through the USB tunnel (for tests and diagnostics).
+    tunnel_datagrams_received: AtomicU64,
     /// Test hook: stop sending keepalives to simulate a peer that went silent.
     #[cfg(test)]
     suppress_heartbeats: AtomicBool,
@@ -201,6 +238,10 @@ impl BridgeRuntime {
                 PREFERRED_PORT_BIND_WAIT.as_millis() as u64
             }),
             mdns_reconnect_fallback: AtomicBool::new(!cfg!(test)),
+            media_tunnel_port: AtomicU16::new(0),
+            media_tunnel_enabled: AtomicBool::new(!cfg!(test)),
+            adb_reverse_enabled: AtomicBool::new(!cfg!(test)),
+            tunnel_datagrams_received: AtomicU64::new(0),
             #[cfg(test)]
             suppress_heartbeats: AtomicBool::new(false),
         }
@@ -344,14 +385,7 @@ impl BridgeRuntime {
                     let now_ns = host_clock_ns();
                     match udp_socket.recv_from(&mut buf) {
                         Ok((n, _peer)) => {
-                            let mut guard = rx_udp.lock().expect("rx mutex");
-                            if let Some((ref mut reasm, ref mut clk, ref mut opus_dec)) = *guard {
-                                if let Ok(step) = reasm.ingest_packet(now_us, &buf[..n]) {
-                                    rt_udp.handle_reassembly_step(
-                                        step, clk, opus_dec, now_us, now_ns,
-                                    );
-                                }
-                            }
+                            rt_udp.ingest_media_datagram(&rx_udp, &buf[..n], now_us, now_ns);
                         }
                         Err(_) => {
                             let mut guard = rx_udp.lock().expect("rx mutex");
@@ -385,7 +419,137 @@ impl BridgeRuntime {
             })
             .map_err(|e| e.to_string())?;
 
+        // USB media tunnel: loopback only, since it is reached through `adb reverse`.
+        let tunnel_listener = bind_preferred_port(
+            media_udp_port,
+            Duration::from_millis(self.preferred_port_wait_ms.load(Ordering::Relaxed)),
+            |port| TcpListener::bind(("127.0.0.1", port)),
+        )
+        .map_err(|e| format!("failed to bind USB media tunnel socket: {e}"))?;
+        let tunnel_port = tunnel_listener.local_addr().map_err(|e| e.to_string())?.port();
+        self.media_tunnel_port.store(tunnel_port, Ordering::Relaxed);
+        let rt_tunnel = Arc::clone(self);
+        let rx_tunnel = Arc::clone(&shared_rx);
+        thread::Builder::new()
+            .name("lensbridge-usb-tunnel-accept".into())
+            .spawn(move || {
+                for incoming in tunnel_listener.incoming().flatten() {
+                    let rt_conn = Arc::clone(&rt_tunnel);
+                    let rx_conn = Arc::clone(&rx_tunnel);
+                    let _ = thread::spawn(move || rt_conn.serve_media_tunnel(incoming, &rx_conn));
+                }
+            })
+            .map_err(|e| e.to_string())?;
+
+        let rt_adb = Arc::clone(self);
+        thread::Builder::new()
+            .name("lensbridge-adb-reverse".into())
+            .spawn(move || rt_adb.run_adb_reverse_watcher(control_port, tunnel_port))
+            .map_err(|e| e.to_string())?;
+
         Ok(())
+    }
+
+    /// Feeds one sealed media datagram (from UDP or the USB tunnel) to the reassembler.
+    fn ingest_media_datagram(
+        &self,
+        shared_rx: &Mutex<Option<(MediaReassembler, KalmanClockSynchronizer, LowLatencyOpusDecoder)>>,
+        datagram: &[u8],
+        now_us: u64,
+        now_ns: u64,
+    ) {
+        let mut guard = shared_rx.lock().expect("rx mutex");
+        if let Some((ref mut reasm, ref mut clk, ref mut opus_dec)) = *guard {
+            if let Ok(step) = reasm.ingest_packet(now_us, datagram) {
+                self.handle_reassembly_step(step, clk, opus_dec, now_us, now_ns);
+            }
+        }
+    }
+
+    /// Reads tunnelled media frames from one USB phone until it disconnects.
+    fn serve_media_tunnel(
+        &self,
+        mut stream: TcpStream,
+        shared_rx: &Mutex<Option<(MediaReassembler, KalmanClockSynchronizer, LowLatencyOpusDecoder)>>,
+    ) {
+        let _ = stream.set_nodelay(true);
+        let mut buf = BytesMut::with_capacity(64 * 1024);
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            let n = match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => n,
+            };
+            buf.extend_from_slice(&chunk[..n]);
+            loop {
+                match try_decode_usb_mux_frame(&buf) {
+                    Ok(Some((channel, payload, used))) => {
+                        if channel == UsbMuxChannel::Media {
+                            self.tunnel_datagrams_received.fetch_add(1, Ordering::Relaxed);
+                            self.ingest_media_datagram(
+                                shared_rx,
+                                payload,
+                                self.mono_us(),
+                                host_clock_ns(),
+                            );
+                        }
+                        let _ = buf.split_to(used);
+                    }
+                    Ok(None) => break,
+                    // Not our framing: drop the connection rather than guess at boundaries.
+                    Err(_) => return,
+                }
+            }
+        }
+    }
+
+    /// Every couple of seconds, installs `adb reverse` for control and the media tunnel on each
+    /// newly attached phone with USB debugging, so a cabled phone reaches this Mac at
+    /// `127.0.0.1`. Needs an ADB server (Android Studio or `adb start-server`); without one this
+    /// costs a refused loopback connection per tick.
+    fn run_adb_reverse_watcher(&self, control_port: u16, tunnel_port: u16) {
+        let adb = PureRustAdbClient::default();
+        let mut reversed: BTreeSet<String> = BTreeSet::new();
+        loop {
+            if self.adb_reverse_enabled.load(Ordering::Relaxed) {
+                if let Ok(devices) = adb.list_devices(Duration::from_millis(250)) {
+                    let online: BTreeSet<String> = devices
+                        .into_iter()
+                        .filter(|d| d.state == "device")
+                        .map(|d| d.serial)
+                        .collect();
+                    // Forget unplugged phones so a replug installs the reverse again.
+                    reversed.retain(|serial| online.contains(serial));
+                    for serial in online {
+                        if reversed.contains(&serial) {
+                            continue;
+                        }
+                        let timeout = Duration::from_millis(500);
+                        let ok = adb
+                            .reverse_forward(&serial, control_port, control_port, timeout)
+                            .and_then(|()| {
+                                adb.reverse_forward(&serial, tunnel_port, tunnel_port, timeout)
+                            });
+                        if ok.is_ok() {
+                            reversed.insert(serial);
+                        }
+                    }
+                }
+            }
+            thread::sleep(ADB_REVERSE_POLL_INTERVAL);
+        }
+    }
+
+    /// The tunnel port to offer a phone, or 0 for UDP. Only a phone on loopback (through
+    /// `adb reverse`) can reach the tunnel.
+    fn tunnel_port_for(&self, observed_transport: TransportKind) -> u32 {
+        if observed_transport == TransportKind::UsbAdb
+            && self.media_tunnel_enabled.load(Ordering::Relaxed)
+        {
+            u32::from(self.media_tunnel_port.load(Ordering::Relaxed))
+        } else {
+            0
+        }
     }
 
     fn serve_inbound_control_connection(
@@ -459,6 +623,7 @@ impl BridgeRuntime {
                     noise_handshake_msg: msg2,
                     udp_media_port: udp_port as u32,
                     session_tag: 0,
+                    media_tunnel_port: self.tunnel_port_for(observed_transport),
                 })),
             };
             stream
@@ -525,6 +690,7 @@ impl BridgeRuntime {
                     noise_handshake_msg: msg2,
                     udp_media_port: udp_port as u32,
                     session_tag: done.media_keys.session_tag as u32,
+                    media_tunnel_port: self.tunnel_port_for(observed_transport),
                 })),
             };
             stream
@@ -1069,6 +1235,7 @@ impl BridgeRuntime {
             stream,
             rx_buf,
             SocketAddr::new(addr.ip(), confirm.udp_media_port as u16),
+            confirm.media_tunnel_port as u16,
             completed.media_keys,
             completed.remote_static_public,
             cipher,
@@ -1096,6 +1263,14 @@ impl BridgeRuntime {
             .parse()
             .map_err(|e: std::net::AddrParseError| e.to_string())?;
 
+        // Prefer the cable: with USB debugging on, the Mac installs `adb reverse` so it is
+        // reachable at loopback on the same port. Without it the connect is refused at once.
+        let usb = SocketAddr::new(IpAddr::from([127, 0, 0, 1]), control_port);
+        if usb != addr {
+            if let Ok(name) = self.ik_reconnect_to(usb, &host_pub, &android_device_name) {
+                return Ok(name);
+            }
+        }
         let first_err = match self.ik_reconnect_to(addr, &host_pub, &android_device_name) {
             Ok(name) => return Ok(name),
             Err(e) => e,
@@ -1181,6 +1356,7 @@ impl BridgeRuntime {
             stream,
             rx_buf,
             SocketAddr::new(addr.ip(), confirm.udp_media_port as u16),
+            confirm.media_tunnel_port as u16,
             completed.media_keys,
             completed.remote_static_public,
             cipher,
@@ -1195,13 +1371,36 @@ impl BridgeRuntime {
         mut stream: TcpStream,
         mut rx_buf: BytesMut,
         peer_udp_addr: SocketAddr,
+        media_tunnel_port: u16,
         media_keys: lensbridge_crypto::DirectionalMediaKeys,
         host_static_public: [u8; 32],
         cipher: Arc<ControlCipher>,
         host_name: String,
     ) -> Result<(), String> {
-        let udp_socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
-        let _ = configure_low_latency_udp_socket(&udp_socket);
+        let tunnel = if media_tunnel_port != 0 && peer_udp_addr.ip().is_loopback() {
+            let tunnel_addr = SocketAddr::new(peer_udp_addr.ip(), media_tunnel_port);
+            TcpStream::connect_timeout(&tunnel_addr, Duration::from_secs(1))
+                .ok()
+                .map(|stream| {
+                    let _ = stream.set_nodelay(true);
+                    // A stalled cable must not wedge the encoder thread for long.
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                    stream
+                })
+        } else {
+            None
+        };
+        let link = match tunnel {
+            Some(stream) => MediaLink::Tunnel(Arc::new(Mutex::new(stream))),
+            None => {
+                let udp_socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+                let _ = configure_low_latency_udp_socket(&udp_socket);
+                MediaLink::Udp {
+                    socket: Arc::new(udp_socket),
+                    peer: peer_udp_addr,
+                }
+            }
+        };
 
         let sealer = StatelessMediaSealer::new(
             MediaCipherSuite::Aes256Gcm,
@@ -1214,8 +1413,7 @@ impl BridgeRuntime {
         {
             let mut sm = self.sender_media.lock().expect("sender media mutex");
             *sm = Some(ActiveSenderMedia {
-                peer_udp_addr,
-                udp_socket: Arc::new(udp_socket),
+                link,
                 hevc_converter: BitstreamConverter::new(WireCodecId::Hevc),
                 avc_converter: BitstreamConverter::new(WireCodecId::Avc),
                 opus_encoder,
@@ -1488,15 +1686,14 @@ impl BridgeRuntime {
                     let sm = self.sender_media.lock().expect("sender media mutex");
                     sm.as_ref().map(|active| {
                         (
-                            Arc::clone(&active.udp_socket),
-                            active.peer_udp_addr,
+                            active.link.clone(),
                             active.packetizer.lookup_retransmits(&nack.missing_packet_seqs),
                         )
                     })
                 };
-                if let Some((socket, addr, pkts)) = retransmit {
+                if let Some((link, pkts)) = retransmit {
                     for pkt in pkts {
-                        let _ = socket.send_to(&pkt, addr);
+                        link.send(&pkt);
                     }
                 }
             }
@@ -1739,8 +1936,7 @@ impl BridgeRuntime {
         let count = datagrams.len();
         // Pace without the lock: a keyframe's datagrams are spread over milliseconds, and
         // audio frames and Micro-NACK retransmits must not wait behind it.
-        let socket = Arc::clone(&active.udp_socket);
-        let peer = active.peer_udp_addr;
+        let link = active.link.clone();
         drop(sm);
         let mut prev_offset_us = 0u32;
         for dgram in datagrams {
@@ -1749,7 +1945,7 @@ impl BridgeRuntime {
                 thread::sleep(Duration::from_micros(delta_us as u64));
                 prev_offset_us = dgram.send_offset_us;
             }
-            let _ = socket.send_to(&dgram.bytes, peer);
+            link.send(&dgram.bytes);
         }
         if is_video_frame {
             self.record_video_frame_for_fps();
@@ -1795,7 +1991,7 @@ impl BridgeRuntime {
                 )
                 .map_err(|e| e.to_string())?;
             for d in dgrams {
-                let _ = active.udp_socket.send_to(&d.bytes, active.peer_udp_addr);
+                active.link.send(&d.bytes);
             }
         }
         Ok(())
@@ -2076,6 +2272,9 @@ fn map_frame_pts_to_mac_ns(
     clk.map_capture_pts_us_to_mac_ns(frame.capture_pts_us, now_ns, frame.clock_discontinuity)
 }
 
+/// How often the Mac checks ADB for newly attached phones to `adb reverse`.
+const ADB_REVERSE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
 /// How long a failed reconnect browses mDNS for the paired Mac.
 const MDNS_RECONNECT_BROWSE: Duration = Duration::from_millis(1_500);
 
@@ -2112,6 +2311,9 @@ fn next_seq(g: &mut RuntimeInner) -> u64 {
 fn enqueue_session_commands(g: &mut RuntimeInner, cmds: Vec<SessionCommand>, now_us: u64) {
     for cmd in cmds {
         let payload = match cmd {
+            // The phone always dials the Mac: over the cable through the `adb reverse` that
+            // `run_adb_reverse_watcher` installs, otherwise over Wi-Fi. There is no
+            // Mac-initiated connection to open, so this needs no control message.
             SessionCommand::ConnectTransport(_) => continue,
             SessionCommand::SendStartStream(spec) => Some(Payload::StartStream(StartStream {
                 video: Some(spec),
@@ -2466,6 +2668,72 @@ mod tests {
         assert!(stranger
             .connect_paired_host("127.0.0.1".into(), port, mac_pub, "Stranger".into())
             .is_err());
+    }
+
+    fn small_hevc_idr() -> Vec<u8> {
+        let mut idr = Vec::new();
+        idr.extend_from_slice(&[0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01, 0xFF]);
+        idr.extend_from_slice(&[0, 0, 0, 1, 0x42, 0x01, 0x01, 0x60, 0x00]);
+        idr.extend_from_slice(&[0, 0, 0, 1, 0x44, 0x01, 0xC1, 0x73]);
+        idr.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01]);
+        idr.extend((0..20_000).map(|i| (i % 251) as u8 | 1));
+        idr
+    }
+
+    #[test]
+    fn usb_phone_tunnels_media_over_tcp_and_the_mac_decodes_it() {
+        let (mac, phone) = paired_pair("Tunnel");
+        mac.media_tunnel_enabled.store(true, Ordering::Relaxed);
+        // The phone reaches the Mac at loopback, as it does through `adb reverse`.
+        pair(&mac, &phone);
+        assert!(matches!(
+            phone.sender_media.lock().unwrap().as_ref().expect("sender").link,
+            MediaLink::Tunnel(_)
+        ));
+
+        phone
+            .push_android_encoded_video(&small_hevc_idr(), 1_000, false, true, 0, false)
+            .expect("send keyframe");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while mac.inner.lock().unwrap().last_video_frame_at.is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(mac.inner.lock().unwrap().last_video_frame_at.is_some(), "keyframe reassembled");
+        assert!(mac.tunnel_datagrams_received.load(Ordering::Relaxed) > 10);
+    }
+
+    #[test]
+    fn wifi_phones_keep_sending_media_over_udp() {
+        // Tunnel off (as for a phone on Wi-Fi): loopback test phones get plain UDP.
+        let (mac, phone) = paired_pair("NoTunnel");
+        pair(&mac, &phone);
+        assert!(matches!(
+            phone.sender_media.lock().unwrap().as_ref().expect("sender").link,
+            MediaLink::Udp { .. }
+        ));
+        phone
+            .push_android_encoded_video(&small_hevc_idr(), 1_000, false, true, 0, false)
+            .expect("send keyframe");
+        thread::sleep(Duration::from_millis(300));
+        assert!(mac.inner.lock().unwrap().last_video_frame_at.is_some());
+        assert_eq!(mac.tunnel_datagrams_received.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn reconnect_prefers_the_usb_path_over_a_dead_wifi_address() {
+        let (mac, phone) = paired_pair("UsbFirst");
+        pair(&mac, &phone);
+        let mac_pub = mac.inner.lock().unwrap().identity.public_key_b64();
+        let port = mac.inner.lock().unwrap().control_port;
+        phone.disconnect_peer();
+        thread::sleep(Duration::from_millis(100));
+
+        // TEST-NET-1: never answers, so trying it first would hang for the connect timeout.
+        let t = Instant::now();
+        phone
+            .connect_paired_host("192.0.2.1".into(), port, mac_pub, "Phone".into())
+            .expect("reaches the Mac over the cable");
+        assert!(t.elapsed() < Duration::from_secs(1), "took {:?}", t.elapsed());
     }
 
     #[test]

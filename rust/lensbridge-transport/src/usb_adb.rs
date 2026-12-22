@@ -122,11 +122,39 @@ impl PureRustAdbClient {
         stream.set_write_timeout(None)?;
         Ok(stream)
     }
+
+    /// `adb -s <serial> reverse tcp:<device_port> tcp:<host_port>`: connections the phone makes
+    /// to `127.0.0.1:<device_port>` reach `<host_port>` on this Mac over the USB cable.
+    /// Replaces an existing reverse for the same device port.
+    pub fn reverse_forward(
+        &self,
+        serial: &str,
+        device_port: u16,
+        host_port: u16,
+        timeout: Duration,
+    ) -> Result<(), TransportError> {
+        let mut stream = TcpStream::connect_timeout(&self.server_addr, timeout)?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+
+        send_adb_command(&mut stream, &format!("host:transport:{serial}"))?;
+        // The first OKAY says the device accepted the service; the second is its result.
+        send_adb_command(
+            &mut stream,
+            &format!("reverse:forward:tcp:{device_port};tcp:{host_port}"),
+        )?;
+        read_adb_status(&mut stream)
+    }
 }
 
 fn send_adb_command(stream: &mut TcpStream, cmd: &str) -> Result<(), TransportError> {
     let req = format_adb_smart_request(cmd);
     stream.write_all(&req)?;
+    read_adb_status(stream)
+}
+
+/// Reads an `OKAY` or `FAIL<hex len><reason>` status from the ADB server.
+fn read_adb_status(stream: &mut TcpStream) -> Result<(), TransportError> {
     let mut status = [0u8; 4];
     stream.read_exact(&mut status)?;
     if &status == b"OKAY" {
@@ -209,5 +237,67 @@ impl DirectUsbAdbHeader {
             data_crc32_sum,
             magic,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    /// Serves one client: reads each length-prefixed request, records it, and answers with
+    /// the next scripted reply.
+    fn fake_adb_server(replies: Vec<&'static [u8]>) -> (SocketAddr, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut requests = Vec::new();
+            let mut replies = replies.into_iter();
+            loop {
+                let mut len_hex = [0u8; 4];
+                if conn.read_exact(&mut len_hex).is_err() {
+                    break;
+                }
+                let len = usize::from_str_radix(std::str::from_utf8(&len_hex).unwrap(), 16).unwrap();
+                let mut body = vec![0u8; len];
+                conn.read_exact(&mut body).unwrap();
+                requests.push(String::from_utf8(body).unwrap());
+                let Some(reply) = replies.next() else { break };
+                conn.write_all(reply).unwrap();
+            }
+            requests
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn reverse_forward_selects_the_device_then_installs_the_reverse() {
+        let (addr, server) = fake_adb_server(vec![b"OKAY", b"OKAYOKAY"]);
+        PureRustAdbClient::new(addr)
+            .reverse_forward("R5CX1234", 55501, 55501, Duration::from_secs(1))
+            .expect("reverse installed");
+        assert_eq!(
+            server.join().unwrap(),
+            vec!["host:transport:R5CX1234", "reverse:forward:tcp:55501;tcp:55501"],
+        );
+    }
+
+    #[test]
+    fn reverse_forward_reports_the_devices_failure_reason() {
+        let (addr, server) = fake_adb_server(vec![b"OKAY", b"OKAYFAIL0011cannot bind 55501"]);
+        let err = PureRustAdbClient::new(addr)
+            .reverse_forward("R5CX1234", 55501, 55501, Duration::from_secs(1))
+            .expect_err("device refused");
+        assert!(err.to_string().contains("cannot bind 55501"), "{err}");
+        server.join().unwrap();
+
+        let (addr, server) = fake_adb_server(vec![b"FAIL000edevice offline"]);
+        let err = PureRustAdbClient::new(addr)
+            .reverse_forward("R5CX1234", 55501, 55501, Duration::from_secs(1))
+            .expect_err("unknown device");
+        assert!(err.to_string().contains("device offline"), "{err}");
+        server.join().unwrap();
     }
 }
