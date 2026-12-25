@@ -5,6 +5,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:lensbridge_ffi/lensbridge_ffi.dart';
 
+import '../state/capture_orientation.dart';
+
 /// Immutable snapshot of Android hardware permissions, USB AOA state, battery,
 /// thermal status, and stationary lid-mount detection.
 @immutable
@@ -145,6 +147,9 @@ abstract interface class AndroidNativeClient {
 
   /// Dims OLED screen brightness and detaches local preview surface.
   Future<void> setOledBlackoutWindow({required bool enabled});
+
+  /// Pins the streamed orientation and adds clockwise quarter turns.
+  Future<void> setCaptureOrientation(CaptureOrientation orientation);
 
   /// Opens Android 14+ Full-Screen Intent permission settings.
   Future<void> openFullScreenIntentSettings();
@@ -295,6 +300,21 @@ class MethodChannelAndroidNativeClient implements AndroidNativeClient {
   }
 
   @override
+  Future<void> setCaptureOrientation(CaptureOrientation orientation) async {
+    try {
+      await _channel.invokeMethod<bool>(
+        'setCaptureOrientation',
+        <String, Object>{
+          'lock': orientation.lock.wire,
+          'quarterTurns': orientation.quarterTurns,
+        },
+      );
+    } on Exception {
+      // Ignore in widget tests.
+    }
+  }
+
+  @override
   Future<void> setOledBlackoutWindow({required bool enabled}) async {
     try {
       await _channel.invokeMethod<bool>(
@@ -339,6 +359,9 @@ class FakeAndroidNativeClient implements AndroidNativeClient {
 
   /// Whether OLED Blackout brightness + preview detachment is active.
   bool blackoutWindowEnabled = false;
+
+  /// Orientation choices sent to the camera pipeline, oldest first.
+  final List<CaptureOrientation> captureOrientations = <CaptureOrientation>[];
 
   final StreamController<bool> _mountCtrl = StreamController<bool>.broadcast();
   final StreamController<(int, bool, int)> _healthCtrl =
@@ -386,6 +409,11 @@ class FakeAndroidNativeClient implements AndroidNativeClient {
   @override
   Future<void> setOledBlackoutWindow({required bool enabled}) async {
     blackoutWindowEnabled = enabled;
+  }
+
+  @override
+  Future<void> setCaptureOrientation(CaptureOrientation orientation) async {
+    captureOrientations.add(orientation);
   }
 
   @override

@@ -6,6 +6,9 @@ import 'package:lensbridge_ffi/lensbridge_ffi.dart';
 import 'package:logging/logging.dart';
 
 import '../services/android_native_channel.dart';
+import 'capture_orientation.dart';
+
+export 'capture_orientation.dart';
 
 /// Immutable state of the LensBridge Android Continuity Companion application.
 @immutable
@@ -21,6 +24,7 @@ class AndroidCompanionState {
     this.pixelShiftIndex = 0,
     this.pairingBusy = false,
     this.statusMessage,
+    this.captureOrientation = const CaptureOrientation(),
   });
 
   /// Whether initialization has completed.
@@ -50,6 +54,9 @@ class AndroidCompanionState {
   /// Transient status feedback banner.
   final String? statusMessage;
 
+  /// Orientation lock and extra rotation applied to the streamed picture.
+  final CaptureOrientation captureOrientation;
+
   /// Returns a copy with selected fields replaced.
   AndroidCompanionState copyWith({
     bool? initialized,
@@ -61,6 +68,7 @@ class AndroidCompanionState {
     int? pixelShiftIndex,
     bool? pairingBusy,
     String? statusMessage,
+    CaptureOrientation? captureOrientation,
   }) => AndroidCompanionState(
     initialized: initialized ?? this.initialized,
     deviceStatus: deviceStatus ?? this.deviceStatus,
@@ -71,6 +79,7 @@ class AndroidCompanionState {
     pixelShiftIndex: pixelShiftIndex ?? this.pixelShiftIndex,
     pairingBusy: pairingBusy ?? this.pairingBusy,
     statusMessage: statusMessage ?? this.statusMessage,
+    captureOrientation: captureOrientation ?? this.captureOrientation,
   );
 }
 
@@ -111,6 +120,7 @@ class AndroidCameraController extends Notifier<AndroidCompanionState> {
   static const String _keyPriv = 'lensbridge_android_x25519_priv_v1';
   static const String _keyPub = 'lensbridge_android_x25519_pub_v1';
   static const String _keyPinnedMac = 'lensbridge_pinned_mac_json_v1';
+  static const String _keyOrientation = 'lensbridge_capture_orientation_v1';
 
   Timer? _commandPumpTimer;
   Timer? _pixelShiftTimer;
@@ -187,12 +197,19 @@ class AndroidCameraController extends Notifier<AndroidCompanionState> {
 
     await _subscribeNativeEvents(native, bridge);
 
+    // A mount's orientation rarely changes, so the choice survives restarts.
+    final orientation = CaptureOrientation.decode(
+      await vault.read(_keyOrientation),
+    );
+    await native.setCaptureOrientation(orientation);
+
     state = state.copyWith(
       initialized: true,
       deviceStatus: devStatus,
       lenses: lenses,
       telemetry: bridge.readTelemetry(),
       pinnedMac: pinned,
+      captureOrientation: orientation,
     );
 
     if (ref.read(enableAndroidTimersProvider)) {
@@ -414,6 +431,22 @@ class AndroidCameraController extends Notifier<AndroidCompanionState> {
           ),
         );
     state = state.copyWith(telemetry: bridge.readTelemetry());
+  }
+
+  /// Streams in [lock] orientation, keeping the current extra rotation.
+  Future<void> setOrientationLock(CaptureOrientationLock lock) =>
+      _applyCaptureOrientation(state.captureOrientation.withLock(lock));
+
+  /// Rotates the streamed picture a further 90° clockwise.
+  Future<void> rotateCaptureClockwise() =>
+      _applyCaptureOrientation(state.captureOrientation.rotatedClockwise());
+
+  Future<void> _applyCaptureOrientation(CaptureOrientation next) async {
+    state = state.copyWith(captureOrientation: next);
+    await ref.read(androidNativeClientProvider).setCaptureOrientation(next);
+    await ref
+        .read(androidSecureVaultProvider)
+        .write(_keyOrientation, next.encode());
   }
 
   /// Engages or unlocks `#000000` OLED Blackout Dock mode, detaching local

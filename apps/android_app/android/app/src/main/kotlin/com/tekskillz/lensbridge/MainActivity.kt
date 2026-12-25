@@ -44,6 +44,8 @@ class MainActivity : FlutterActivity() {
     private var methodChannel: MethodChannel? = null
     private var surfaceProducer: TextureRegistry.SurfaceProducer? = null
     private var cameraPipeline: CameraEncoderPipeline? = null
+    private var captureOrientationLock = CaptureOrientation.Lock.AUTO
+    private var captureQuarterTurns = 0
     private var audioPipeline: AudioCapturePipeline? = null
     private var pendingStartStreamParams: PendingStartStream? = null
 
@@ -100,6 +102,7 @@ class MainActivity : FlutterActivity() {
 
         val cam = CameraEncoderPipeline(applicationContext).also {
             it.setPreviewSurface(producer.surface)
+            it.setCaptureOrientation(captureOrientationLock, captureQuarterTurns)
         }
         producer.setCallback(
             object : TextureRegistry.SurfaceProducer.Callback {
@@ -209,6 +212,14 @@ class MainActivity : FlutterActivity() {
             "applyHardwareCommand" -> {
                 val cmdType = call.argument<String>("commandType") ?: ""
                 applyRustHardwareCommand(cmdType, call)
+                result.success(true)
+            }
+
+            "setCaptureOrientation" -> {
+                captureOrientationLock =
+                    CaptureOrientation.Lock.fromWire(call.argument<String>("lock"))
+                captureQuarterTurns = call.argument<Int>("quarterTurns") ?: 0
+                cameraPipeline?.setCaptureOrientation(captureOrientationLock, captureQuarterTurns)
                 result.success(true)
             }
 

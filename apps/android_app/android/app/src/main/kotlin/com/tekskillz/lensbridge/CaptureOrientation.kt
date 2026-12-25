@@ -37,6 +37,58 @@ object CaptureOrientation {
         return ((cw + 45) / 90) % 4
     }
 
+    /**
+     * Orientation the user pinned the stream to from the phone app.
+     *
+     * [AUTO] follows the orientation sensor. [LANDSCAPE] and [PORTRAIT] ignore it, for mounts
+     * where the sensor reads wrong (a phone lying flat, or standing on a tripod head that
+     * tilts past 45°).
+     */
+    enum class Lock {
+        AUTO,
+        LANDSCAPE,
+        PORTRAIT;
+
+        companion object {
+            fun fromWire(value: String?): Lock =
+                when (value) {
+                    "landscape" -> LANDSCAPE
+                    "portrait" -> PORTRAIT
+                    else -> AUTO
+                }
+        }
+    }
+
+    /**
+     * Device orientation to stamp frames with. A lock keeps the side the phone is nearest to
+     * (landscape-left vs landscape-right), defaulting to top-of-phone-left for a lid mount.
+     */
+    fun effectiveDeviceOrientation(sensedDeg: Int, lock: Lock): Int =
+        when (lock) {
+            Lock.AUTO -> sensedDeg
+            Lock.LANDSCAPE -> if (sensedDeg == 90) 90 else 270
+            Lock.PORTRAIT -> if (sensedDeg == 180) 180 else 0
+        }
+
+    /**
+     * Quadrant stamped on each frame: the upright rotation for the (possibly locked) pose,
+     * plus the user's extra clockwise quarter turns from the Rotate button.
+     */
+    fun streamQuadrant(
+        sensorOrientationDeg: Int,
+        sensedDeviceDeg: Int,
+        frontFacing: Boolean,
+        lock: Lock,
+        extraQuarterTurns: Int,
+    ): Int {
+        val base = rotationQuadrant(
+            sensorOrientationDeg,
+            effectiveDeviceOrientation(sensedDeviceDeg, lock),
+            frontFacing,
+        )
+        return Math.floorMod(base + extraQuarterTurns, 4)
+    }
+
     private fun angularDistance(a: Int, b: Int): Int {
         val d = abs(a - b) % 360
         return min(d, 360 - d)

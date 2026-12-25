@@ -97,6 +97,8 @@ class CameraEncoderPipeline(private val context: Context) {
     @Volatile private var deviceOrientationDeg: Int = 0
     @Volatile private var activeSensorOrientationDeg: Int = 90
     @Volatile private var activeFrontFacing: Boolean = false
+    @Volatile private var orientationLock: CaptureOrientation.Lock = CaptureOrientation.Lock.AUTO
+    @Volatile private var extraQuarterTurns: Int = 0
     @Volatile private var timestampSourceRealtime: Boolean = false
     @Volatile private var lastOutputPtsNs: Long = 0L
 
@@ -786,12 +788,23 @@ class CameraEncoderPipeline(private val context: Context) {
         lastOutputPtsNs = 0L
     }
 
-    /** Clockwise quadrant for the frame being encoded now, from sensor mount + phone pose. */
+    /**
+     * Pins the stream orientation and adds clockwise quarter turns. Takes effect on the next
+     * encoded frame; the Mac rotates every frame by its stamped quadrant.
+     */
+    fun setCaptureOrientation(lock: CaptureOrientation.Lock, quarterTurns: Int) {
+        orientationLock = lock
+        extraQuarterTurns = Math.floorMod(quarterTurns, 4)
+    }
+
+    /** Clockwise quadrant for the frame being encoded now: sensor mount, pose, user choice. */
     private fun currentRotationQuadrant(): Int =
-        CaptureOrientation.rotationQuadrant(
+        CaptureOrientation.streamQuadrant(
             activeSensorOrientationDeg,
             deviceOrientationDeg,
             activeFrontFacing,
+            orientationLock,
+            extraQuarterTurns,
         )
 
     private fun compute35mmEquivalentFocalMm(chars: CameraCharacteristics): Double {

@@ -63,10 +63,7 @@ void main() {
       expect(find.textContaining('Redmi Note 13 Pro'), findsOneWidget);
       // The discovered lenses are published so the Mac can offer the same ones.
       expect(bridge.reportedLenses, isNotEmpty);
-      expect(
-        bridge.reportedLenses.map((l) => l.label),
-        contains('0.5x'),
-      );
+      expect(bridge.reportedLenses.map((l) => l.label), contains('0.5x'));
 
       // Switch to 0.5x Ultra-Wide lens and toggle Torch.
       await tester.ensureVisible(find.text('0.5x'));
@@ -181,7 +178,10 @@ void main() {
       expect(pinned.lastHostIp, '192.168.1.42');
       expect(pinned.controlPort, 55519);
       expect(pinned.fingerprint, '9f86d081', reason: 'same as the Mac screen');
-      expect(pinned.publicKeyB64, 'MacStaticKeyB64MacStaticKeyB64MacStaticKey0');
+      expect(
+        pinned.publicKeyB64,
+        'MacStaticKeyB64MacStaticKeyB64MacStaticKey0',
+      );
       expect(pinned.name, 'Johns-MacBook-Pro');
 
       // On returning to the viewfinder in Armed standby, Reconnect must be available.

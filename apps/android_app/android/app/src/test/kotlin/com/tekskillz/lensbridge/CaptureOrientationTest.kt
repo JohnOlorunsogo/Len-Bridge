@@ -23,6 +23,41 @@ class CaptureOrientationTest {
     }
 
     @Test
+    fun landscapeLockStreamsUprightLandscapeWhateverTheSensorSays() {
+        val lock = CaptureOrientation.Lock.LANDSCAPE
+        // Sensor thinks the phone is upright (or it lies flat and kept 0): stream as if it is
+        // mounted top-left, i.e. raw landscape sensor frames.
+        assertEquals(0, CaptureOrientation.streamQuadrant(90, 0, false, lock, 0))
+        // Mounted top-right: keep that side rather than flipping it upside down.
+        assertEquals(2, CaptureOrientation.streamQuadrant(90, 90, false, lock, 0))
+    }
+
+    @Test
+    fun portraitLockIgnoresALandscapeReading() {
+        val lock = CaptureOrientation.Lock.PORTRAIT
+        assertEquals(1, CaptureOrientation.streamQuadrant(90, 270, false, lock, 0))
+        assertEquals(3, CaptureOrientation.streamQuadrant(90, 180, false, lock, 0))
+    }
+
+    @Test
+    fun rotateAddsClockwiseQuarterTurnsOnTopOfAuto() {
+        val auto = CaptureOrientation.Lock.AUTO
+        assertEquals(1, CaptureOrientation.streamQuadrant(90, 270, false, auto, 1))
+        assertEquals(3, CaptureOrientation.streamQuadrant(90, 270, false, auto, 3))
+        // Wraps, and tolerates out-of-range input.
+        assertEquals(0, CaptureOrientation.streamQuadrant(90, 0, false, auto, 3))
+        assertEquals(3, CaptureOrientation.streamQuadrant(90, 270, false, auto, -1))
+    }
+
+    @Test
+    fun lockParsesFromTheChannelAndDefaultsToAuto() {
+        assertEquals(CaptureOrientation.Lock.LANDSCAPE, CaptureOrientation.Lock.fromWire("landscape"))
+        assertEquals(CaptureOrientation.Lock.PORTRAIT, CaptureOrientation.Lock.fromWire("portrait"))
+        assertEquals(CaptureOrientation.Lock.AUTO, CaptureOrientation.Lock.fromWire(null))
+        assertEquals(CaptureOrientation.Lock.AUTO, CaptureOrientation.Lock.fromWire("sideways"))
+    }
+
+    @Test
     fun snapKeepsOrientationWhileFlatOrNearBoundary() {
         // Lying flat reports ORIENTATION_UNKNOWN (-1): keep the last pose.
         assertEquals(270, CaptureOrientation.snapDeviceOrientation(-1, 270))
