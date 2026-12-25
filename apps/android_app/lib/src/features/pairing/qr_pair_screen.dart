@@ -7,6 +7,7 @@ import 'package:lensbridge_ui/lensbridge_ui.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
 import '../../state/android_camera_providers.dart';
+import '../../widgets/screen_header.dart';
 
 /// Controls whether the live hardware [MobileScanner] camera widget is mounted
 /// (`false` during headless `testWidgets`).
@@ -14,8 +15,8 @@ final Provider<bool> enableLiveQrCameraProvider = Provider<bool>(
   (Ref ref) => true,
 );
 
-/// `Noise_XXpsk3` QR Pairing screen scanning `lensbridge://pair?d=...` codes
-/// displayed on macOS Studio, with manual URI entry fallback.
+/// Scans the pairing QR code shown by LensBridge on the Mac, with a pasted
+/// link as the fallback.
 class QrPairScreen extends ConsumerStatefulWidget {
   /// Creates a [QrPairScreen].
   const QrPairScreen({super.key});
@@ -81,166 +82,89 @@ class _QrPairScreenState extends ConsumerState<QrPairScreen> {
       ),
     );
     final theme = Theme.of(context);
+    final tokens = LensBridgeTokens.of(context);
 
     return Scaffold(
       body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(LensBridgeSpacing.lg),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              Wrap(
-                alignment: WrapAlignment.spaceBetween,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                spacing: LensBridgeSpacing.sm,
-                runSpacing: LensBridgeSpacing.sm,
-                children: <Widget>[
-                  Text(
-                    'Pair with Mac Studio',
-                    style: theme.textTheme.titleLarge?.copyWith(
-                      fontWeight: FontWeight.w800,
-                    ),
-                  ),
-                  _PairNavButton(
-                    icon: Icons.arrow_back_rounded,
-                    label: 'Back',
-                    onTap: () => context.go('/'),
-                  ),
-                ],
-              ),
-              const SizedBox(height: LensBridgeSpacing.lg),
-              HairlineSectionCard(
-                title: 'Scan Mac LensBridge QR Code',
-                child: SizedBox(
-                  height: 220,
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(12),
-                    child: liveScanner
-                        ? MobileScanner(
-                            controller: _scannerController,
-                            onDetect: (BarcodeCapture capture) {
-                              for (final code in capture.barcodes) {
-                                final raw = code.rawValue;
-                                if (raw != null &&
-                                    raw.startsWith('lensbridge://pair')) {
-                                  unawaited(_submitUri(raw));
-                                  break;
-                                }
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 560),
+            child: ListView(
+              padding: const EdgeInsets.all(LensBridgeSpacing.lg),
+              children: <Widget>[
+                ScreenHeader(
+                  title: 'Pair with your Mac',
+                  onBack: () => context.go('/'),
+                ),
+                const SizedBox(height: LensBridgeSpacing.md),
+                Text(
+                  'On your Mac, open LensBridge and choose Pair phone. '
+                  'Then point this camera at the code.',
+                  style: theme.textTheme.bodyLarge,
+                ),
+                const SizedBox(height: LensBridgeSpacing.lg),
+                ViewfinderFrame(
+                  aspectRatio: 1,
+                  child: liveScanner
+                      ? MobileScanner(
+                          controller: _scannerController,
+                          onDetect: (BarcodeCapture capture) {
+                            for (final code in capture.barcodes) {
+                              final raw = code.rawValue;
+                              if (raw != null &&
+                                  raw.startsWith('lensbridge://pair')) {
+                                unawaited(_submitUri(raw));
+                                break;
                               }
-                            },
-                          )
-                        : const DecoratedBox(
-                            decoration: BoxDecoration(color: Color(0xFF0F172A)),
-                            child: Center(
-                              child: Text(
-                                'Camera QR Scanner Standby',
-                                style: TextStyle(
-                                  color: Color(0xFFF8FAFC),
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
+                            }
+                          },
+                        )
+                      : Center(
+                          child: Text(
+                            'Scanner paused',
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              color: tokens.osdText,
                             ),
                           ),
-                  ),
-                ),
-              ),
-              const SizedBox(height: LensBridgeSpacing.lg),
-              HairlineSectionCard(
-                title: 'Or Paste Pairing URI',
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: <Widget>[
-                    TextField(
-                      controller: _uriController,
-                      decoration: const InputDecoration(
-                        labelText: 'Mac Pairing URI',
-                        hintText: 'lensbridge://pair?d=...',
-                        border: OutlineInputBorder(),
-                      ),
-                    ),
-                    const SizedBox(height: LensBridgeSpacing.md),
-                    _PairNavButton(
-                      icon: Icons.verified_outlined,
-                      label: busy ? 'Pairing…' : 'Verify & Pair Mac',
-                      primary: true,
-                      onTap: () => unawaited(_submitUri(_uriController.text)),
-                    ),
-                    if (message != null && message.isNotEmpty) ...<Widget>[
-                      const SizedBox(height: LensBridgeSpacing.md),
-                      Text(
-                        message,
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant,
                         ),
-                      ),
-                    ],
-                  ],
                 ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _PairNavButton extends StatelessWidget {
-  const _PairNavButton({
-    required this.icon,
-    required this.label,
-    required this.onTap,
-    this.primary = false,
-  });
-
-  final IconData icon;
-  final String label;
-  final VoidCallback onTap;
-  final bool primary;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final bg = primary ? scheme.primary : Colors.transparent;
-    final fg = primary ? scheme.onPrimary : scheme.onSurface;
-
-    return Semantics(
-      button: true,
-      label: label,
-      excludeSemantics: true,
-      child: Material(
-        color: bg,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-          side: BorderSide(color: primary ? scheme.primary : scheme.outline),
-        ),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(12),
-          onTap: onTap,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minWidth: 56, minHeight: 48),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(
-                horizontal: LensBridgeSpacing.lg,
-                vertical: LensBridgeSpacing.sm,
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: <Widget>[
-                  Icon(icon, size: 18, color: fg),
-                  const SizedBox(width: 6),
-                  Flexible(
-                    child: Text(
-                      label,
-                      style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                        color: fg,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
+                if (message != null && message.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: LensBridgeSpacing.md),
+                  StatusNotice(
+                    message: message,
+                    tone: ref.read(androidCameraProvider).statusIsProblem
+                        ? StatusTone.warning
+                        : StatusTone.info,
                   ),
                 ],
-              ),
+                const SizedBox(height: LensBridgeSpacing.lg),
+                HairlineSectionCard(
+                  title: "Can't scan?",
+                  description:
+                      'Copy the pairing link on your Mac and paste it here.',
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      TextField(
+                        controller: _uriController,
+                        keyboardType: TextInputType.url,
+                        decoration: const InputDecoration(
+                          labelText: 'Pairing link',
+                          hintText: 'lensbridge://pair?d=…',
+                        ),
+                        onSubmitted: (String v) => unawaited(_submitUri(v)),
+                      ),
+                      const SizedBox(height: LensBridgeSpacing.md),
+                      FilledButton(
+                        onPressed: busy
+                            ? null
+                            : () => unawaited(_submitUri(_uriController.text)),
+                        child: Text(busy ? 'Pairing…' : 'Pair'),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ),
           ),
         ),

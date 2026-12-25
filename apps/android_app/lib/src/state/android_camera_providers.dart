@@ -24,6 +24,7 @@ class AndroidCompanionState {
     this.pixelShiftIndex = 0,
     this.pairingBusy = false,
     this.statusMessage,
+    this.statusIsProblem = false,
     this.captureOrientation = const CaptureOrientation(),
   });
 
@@ -54,6 +55,10 @@ class AndroidCompanionState {
   /// Transient status feedback banner.
   final String? statusMessage;
 
+  /// Whether [statusMessage] reports something that went wrong (and so is
+  /// worth showing on the home screen, not only where it happened).
+  final bool statusIsProblem;
+
   /// Orientation lock and extra rotation applied to the streamed picture.
   final CaptureOrientation captureOrientation;
 
@@ -68,6 +73,7 @@ class AndroidCompanionState {
     int? pixelShiftIndex,
     bool? pairingBusy,
     String? statusMessage,
+    bool? statusIsProblem,
     CaptureOrientation? captureOrientation,
   }) => AndroidCompanionState(
     initialized: initialized ?? this.initialized,
@@ -79,6 +85,7 @@ class AndroidCompanionState {
     pixelShiftIndex: pixelShiftIndex ?? this.pixelShiftIndex,
     pairingBusy: pairingBusy ?? this.pairingBusy,
     statusMessage: statusMessage ?? this.statusMessage,
+    statusIsProblem: statusIsProblem ?? this.statusIsProblem,
     captureOrientation: captureOrientation ?? this.captureOrientation,
   );
 }
@@ -308,14 +315,17 @@ class AndroidCameraController extends Notifier<AndroidCompanionState> {
     final trimmed = rawUri.trim();
     if (!trimmed.startsWith('lensbridge://pair')) {
       state = state.copyWith(
-        statusMessage: 'Invalid QR code — scan a LensBridge Mac pairing code.',
+        statusMessage:
+            'Invalid QR code. Scan the code shown in LensBridge on your Mac.',
+        statusIsProblem: true,
       );
       return false;
     }
 
     state = state.copyWith(
       pairingBusy: true,
-      statusMessage: 'Performing Noise_XXpsk3 mutual authentication…',
+      statusMessage: 'Pairing…',
+      statusIsProblem: false,
     );
     final bridge = ref.read(androidBridgeClientProvider);
     final vault = ref.read(androidSecureVaultProvider);
@@ -345,13 +355,18 @@ class AndroidCameraController extends Notifier<AndroidCompanionState> {
         pairingBusy: false,
         pinnedMac: pinned,
         telemetry: snap,
-        statusMessage: 'Paired & encrypted with ${pinned.name}.',
+        statusMessage: 'Paired with ${pinned.name}.',
+        statusIsProblem: false,
       );
       return true;
     } on Exception catch (e) {
+      _log.warning('QR pairing failed: $e');
       state = state.copyWith(
         pairingBusy: false,
-        statusMessage: 'Pairing failed: $e',
+        statusMessage:
+            'Pairing failed. Make sure the Mac and phone are on the same '
+            'Wi-Fi, then scan a fresh code.',
+        statusIsProblem: true,
       );
       return false;
     }
@@ -367,8 +382,8 @@ class AndroidCameraController extends Notifier<AndroidCompanionState> {
     if (userInitiated) {
       state = state.copyWith(
         pairingBusy: true,
-        statusMessage:
-            'Reconnecting to ${pinned.name} (${pinned.lastHostIp}:${pinned.controlPort})…',
+        statusMessage: 'Reconnecting to ${pinned.name}…',
+        statusIsProblem: false,
       );
     }
     final bridge = ref.read(androidBridgeClientProvider);
@@ -382,18 +397,22 @@ class AndroidCameraController extends Notifier<AndroidCompanionState> {
       state = state.copyWith(
         pairingBusy: false,
         telemetry: bridge.readTelemetry(),
-        statusMessage: 'Connected to $hostName (1-RTT Noise_IK).',
+        statusMessage: 'Connected to $hostName.',
+        statusIsProblem: false,
       );
     } on Exception catch (e) {
       if (userInitiated) {
         final raw = e.toString();
-        final hint = raw.contains('closed during handshake')
-            ? ' Mac key may have rotated — scan a fresh QR code.'
-            : '';
+        _log.warning('Reconnect to ${pinned.lastHostIp} failed: $raw');
+        final message = raw.contains('closed during handshake')
+            ? '${pinned.name} no longer recognises this phone. Pair again '
+                  'by scanning the code on your Mac.'
+            : "Couldn't reach ${pinned.name}. Check that it's awake and on "
+                  'the same Wi-Fi, or connect a USB cable.';
         state = state.copyWith(
           pairingBusy: false,
-          statusMessage:
-              'Could not reach ${pinned.name} (${pinned.lastHostIp}): $raw$hint',
+          statusMessage: message,
+          statusIsProblem: true,
         );
       }
     } finally {

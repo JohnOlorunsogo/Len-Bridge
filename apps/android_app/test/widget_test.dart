@@ -76,22 +76,34 @@ void main() {
         isTrue,
       );
 
-      await tester.tap(find.text('Torch Off'));
+      await tester.tap(find.text('Torch'));
       await tester.pumpAndSettle();
       expect(bridge.readTelemetry().torchEnabled, isTrue);
 
+      // Lock the stream to landscape and turn it a quarter clockwise.
+      await tester.ensureVisible(find.text('Landscape'));
+      await tester.tap(find.text('Landscape'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Rotate 90°'));
+      await tester.pumpAndSettle();
+      expect(native.captureOrientations.last.encode(), 'landscape:1');
+      expect(find.text('Rotated 90° clockwise'), findsOneWidget);
+      expect(find.text('Always sends a wide picture.'), findsOneWidget);
+
       // Navigate to Setup and verify Xiaomi/Redmi HyperOS guidance renders.
-      await tester.tap(find.text('Setup'));
+      await tester.ensureVisible(find.byTooltip('Phone setup'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Phone setup'));
       await tester.pumpAndSettle();
       expect(find.textContaining('Xiaomi / Redmi HyperOS'), findsOneWidget);
-      await tester.tap(find.text('Back'));
+      await tester.tap(find.byTooltip('Back'));
       await tester.pumpAndSettle();
 
       // Navigate to Pair Mac, test invalid URI rejection, then valid QR URI.
-      await tester.tap(find.text('Pair Mac'));
+      await tester.tap(find.byTooltip('Pair with a Mac'));
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), 'https://wrong.example');
-      await tester.tap(find.text('Verify & Pair Mac'));
+      await tester.tap(find.text('Pair'));
       await tester.pumpAndSettle();
       expect(find.textContaining('Invalid QR code'), findsOneWidget);
 
@@ -99,28 +111,28 @@ void main() {
         find.byType(TextField),
         'lensbridge://pair?d=eyJ2ZXJzaW9uIjoxfQ',
       );
-      await tester.tap(find.text('Verify & Pair Mac'));
+      await tester.tap(find.text('Pair'));
       await tester.pumpAndSettle();
       expect(await vault.read('lensbridge_pinned_mac_json_v1'), isNotNull);
 
       // Engage OLED Blackout Dock: normal tap must NOT unlock, long-press MUST!
-      await tester.ensureVisible(find.text('OLED Blackout Dock'));
+      await tester.ensureVisible(find.text('Black out screen'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('OLED Blackout Dock'));
+      await tester.tap(find.text('Black out screen'));
       await tester.pumpAndSettle();
       expect(native.blackoutWindowEnabled, isTrue);
-      expect(find.text('Long-Press to Exit OLED Dock'), findsOneWidget);
+      expect(find.text('Hold to wake screen'), findsOneWidget);
 
       // Short accidental tap should keep OLED Blackout locked.
-      await tester.tap(find.text('Long-Press to Exit OLED Dock'));
+      await tester.tap(find.text('Hold to wake screen'));
       await tester.pumpAndSettle();
       expect(native.blackoutWindowEnabled, isTrue);
 
       // Deliberate long-press unlocks OLED Blackout and restores preview.
-      await tester.longPress(find.text('Long-Press to Exit OLED Dock'));
+      await tester.longPress(find.text('Hold to wake screen'));
       await tester.pumpAndSettle();
       expect(native.blackoutWindowEnabled, isFalse);
-      expect(find.text('OLED Blackout Dock'), findsOneWidget);
+      expect(find.text('Black out screen'), findsOneWidget);
     },
   );
 
@@ -169,7 +181,7 @@ void main() {
         find.byType(TextField),
         'lensbridge://pair?d=$encoded',
       );
-      await tester.tap(find.text('Verify & Pair Mac'));
+      await tester.tap(find.text('Pair'));
       await tester.pumpAndSettle();
 
       final savedRaw = await vault.read('lensbridge_pinned_mac_json_v1');

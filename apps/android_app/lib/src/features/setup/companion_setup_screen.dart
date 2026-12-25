@@ -6,9 +6,9 @@ import 'package:go_router/go_router.dart';
 import 'package:lensbridge_ui/lensbridge_ui.dart';
 
 import '../../state/android_camera_providers.dart';
+import '../../widgets/screen_header.dart';
 
-/// Guided Continuity readiness checklist tailored for Samsung One UI and
-/// Xiaomi/Redmi HyperOS background power & Android 14–16+ wake rules.
+/// Three steps that keep the phone ready to stream while it sits on a mount.
 class CompanionSetupScreen extends ConsumerWidget {
   /// Creates a [CompanionSetupScreen].
   const CompanionSetupScreen({super.key});
@@ -19,111 +19,67 @@ class CompanionSetupScreen extends ConsumerWidget {
       androidCameraProvider.select((AndroidCompanionState s) => s.deviceStatus),
     );
     final ctrl = ref.read(androidCameraProvider.notifier);
-    final theme = Theme.of(context);
 
-    final oemBatteryGuide = status.isXiaomiOrRedmi
-        ? 'Xiaomi / Redmi HyperOS: Set Battery Saver to "No Restrictions" and '
-              'enable Autostart so BLE lid-mount standby stays armed.'
-        : 'Samsung One UI: Set App Info -> Battery to "Unrestricted" so 60fps '
-              'OLED Blackout sessions never throttle Wi-Fi.';
+    final batteryGuide = status.isXiaomiOrRedmi
+        ? 'On Xiaomi / Redmi HyperOS, set Battery saver to No restrictions '
+              'and turn on Autostart.'
+        : status.isSamsung
+        ? 'On Samsung One UI, set App info › Battery to Unrestricted.'
+        : 'Set LensBridge’s battery use to Unrestricted in App info.';
 
     return Scaffold(
       body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(LensBridgeSpacing.lg),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              Wrap(
-                alignment: WrapAlignment.spaceBetween,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                spacing: LensBridgeSpacing.sm,
-                runSpacing: LensBridgeSpacing.sm,
-                children: <Widget>[
-                  Text(
-                    'Continuity Readiness',
-                    style: theme.textTheme.titleLarge?.copyWith(
-                      fontWeight: FontWeight.w800,
-                    ),
-                  ),
-                  _SetupActionButton(
-                    icon: Icons.arrow_back_rounded,
-                    label: 'Back',
-                    onTap: () => context.go('/'),
-                  ),
-                ],
-              ),
-              const SizedBox(height: LensBridgeSpacing.lg),
-              HairlineSectionCard(
-                title: '1. Camera, 48 kHz Microphone & BLE Permissions',
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text(
-                      status.hasCameraPermission && status.hasMicPermission
-                          ? 'Granted — Camera2 & 48 kHz Opus audio ready'
-                          : 'Required — Grant Camera & Microphone access',
-                      style: theme.textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    const SizedBox(height: LensBridgeSpacing.md),
-                    _SetupActionButton(
-                      icon: Icons.security_rounded,
-                      label: 'Grant Media Permissions',
-                      onTap: () => unawaited(ctrl.requestPermissions()),
-                    ),
-                  ],
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 640),
+            child: ListView(
+              padding: const EdgeInsets.all(LensBridgeSpacing.lg),
+              children: <Widget>[
+                ScreenHeader(
+                  title: 'Phone setup',
+                  onBack: () => context.go('/'),
                 ),
-              ),
-              const SizedBox(height: LensBridgeSpacing.lg),
-              HairlineSectionCard(
-                title: '2. Samsung One UI & Redmi HyperOS Battery Policy',
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text(
-                      oemBatteryGuide,
-                      style: theme.textTheme.bodyMedium?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                    const SizedBox(height: LensBridgeSpacing.md),
-                    _SetupActionButton(
-                      icon: Icons.battery_saver_rounded,
-                      label: status.ignoringBatteryOptimizations
-                          ? 'Unrestricted Battery Enabled'
-                          : 'Open Battery Settings',
-                      onTap: () => unawaited(ctrl.openBatterySettings()),
-                    ),
-                  ],
+                const SizedBox(height: LensBridgeSpacing.md),
+                Text(
+                  'Do these once so the phone is ready whenever your Mac '
+                  'needs the camera.',
+                  style: Theme.of(context).textTheme.bodyLarge,
                 ),
-              ),
-              const SizedBox(height: LensBridgeSpacing.lg),
-              HairlineSectionCard(
-                title: '3. Android 14+ Instant Lid-Mount Wake',
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text(
-                      'Allows macOS Zoom/FaceTime demand to present an instant '
-                      'wake card when your phone is locked on a MacBook mount.',
-                      style: theme.textTheme.bodyMedium?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                    const SizedBox(height: LensBridgeSpacing.md),
-                    _SetupActionButton(
-                      icon: Icons.notifications_active_outlined,
-                      label: status.canUseFullScreenIntent
-                          ? 'Full-Screen Wake Ready'
-                          : 'Allow Full-Screen Wake',
-                      onTap: () => unawaited(ctrl.openFullScreenWakeSettings()),
-                    ),
-                  ],
+                const SizedBox(height: LensBridgeSpacing.lg),
+                _SetupStep(
+                  number: 1,
+                  done: status.hasCameraPermission && status.hasMicPermission,
+                  title: 'Allow camera and microphone',
+                  body:
+                      'LensBridge needs both to send video and sound to '
+                      'your Mac.',
+                  actionLabel: 'Allow access',
+                  onAction: () => unawaited(ctrl.requestPermissions()),
                 ),
-              ),
-            ],
+                const SizedBox(height: LensBridgeSpacing.md),
+                _SetupStep(
+                  number: 2,
+                  done: status.ignoringBatteryOptimizations,
+                  title: 'Let it run in the background',
+                  body:
+                      '$batteryGuide Otherwise the phone may stop '
+                      'listening for your Mac.',
+                  actionLabel: 'Open battery settings',
+                  onAction: () => unawaited(ctrl.openBatterySettings()),
+                ),
+                const SizedBox(height: LensBridgeSpacing.md),
+                _SetupStep(
+                  number: 3,
+                  done: status.canUseFullScreenIntent,
+                  title: 'Wake from the lock screen',
+                  body:
+                      'Lets the camera start when a call begins on your '
+                      'Mac, even if the phone is locked.',
+                  actionLabel: 'Allow full-screen wake',
+                  onAction: () => unawaited(ctrl.openFullScreenWakeSettings()),
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -131,59 +87,77 @@ class CompanionSetupScreen extends ConsumerWidget {
   }
 }
 
-class _SetupActionButton extends StatelessWidget {
-  const _SetupActionButton({
-    required this.icon,
-    required this.label,
-    required this.onTap,
+class _SetupStep extends StatelessWidget {
+  const _SetupStep({
+    required this.number,
+    required this.done,
+    required this.title,
+    required this.body,
+    required this.actionLabel,
+    required this.onAction,
   });
 
-  final IconData icon;
-  final String label;
-  final VoidCallback onTap;
+  final int number;
+  final bool done;
+  final String title;
+  final String body;
+  final String actionLabel;
+  final VoidCallback onAction;
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Semantics(
-      button: true,
-      label: label,
-      excludeSemantics: true,
-      child: Material(
-        color: Colors.transparent,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-          side: BorderSide(color: scheme.outline),
-        ),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(12),
-          onTap: onTap,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minWidth: 56, minHeight: 48),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(
-                horizontal: LensBridgeSpacing.lg,
-                vertical: LensBridgeSpacing.sm,
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final tokens = LensBridgeTokens.of(context);
+
+    return HairlineSectionCard(
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Semantics(
+            label: done ? 'Step $number, done' : 'Step $number, to do',
+            excludeSemantics: true,
+            child: Container(
+              width: 32,
+              height: 32,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: done ? tokens.healthy : Colors.transparent,
+                border: done ? null : Border.all(color: scheme.outline),
               ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Icon(icon, size: 18, color: scheme.onSurface),
-                  const SizedBox(width: 6),
-                  Flexible(
-                    child: Text(
-                      label,
-                      style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                        color: scheme.onSurface,
-                        fontWeight: FontWeight.w700,
+              child: done
+                  ? Icon(Icons.check_rounded, size: 18, color: scheme.surface)
+                  : Text(
+                      '$number',
+                      style: LensBridgeTheme.tabularMetricStyle(
+                        theme.textTheme.labelLarge,
                       ),
                     ),
-                  ),
-                ],
-              ),
             ),
           ),
-        ),
+          const SizedBox(width: LensBridgeSpacing.md),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(title, style: theme.textTheme.titleMedium),
+                const SizedBox(height: LensBridgeSpacing.xs),
+                Text(
+                  body,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: LensBridgeSpacing.md),
+                if (done)
+                  Text('Done', style: theme.textTheme.labelLarge)
+                else
+                  OutlinedButton(onPressed: onAction, child: Text(actionLabel)),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }

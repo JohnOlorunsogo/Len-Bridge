@@ -182,11 +182,18 @@ class LensBridgeWordmark extends StatelessWidget {
         children: <Widget>[
           LensBridgeMark(size: markSize),
           SizedBox(width: markSize * 0.36),
-          Text(
-            'LensBridge',
-            style: theme.textTheme.titleLarge?.copyWith(
-              fontSize: markSize * 0.64,
-              letterSpacing: -0.2,
+          // A logotype keeps its size when the user enlarges text.
+          Flexible(
+            child: Text(
+              'LensBridge',
+              maxLines: 1,
+              overflow: TextOverflow.fade,
+              softWrap: false,
+              textScaler: TextScaler.noScaling,
+              style: theme.textTheme.titleLarge?.copyWith(
+                fontSize: markSize * 0.64,
+                letterSpacing: -0.2,
+              ),
             ),
           ),
         ],

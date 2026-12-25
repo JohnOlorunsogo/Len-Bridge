@@ -14,9 +14,10 @@ enum TallyState {
   offline,
 }
 
-/// A tally light with a text label. The label always says the state in
-/// words, so colour is never the only signal.
-class TallyIndicator extends StatefulWidget {
+/// A tally light with a text label. Steady, like the lamp on a studio
+/// camera; the label always says the state in words, so colour is never the
+/// only signal.
+class TallyIndicator extends StatelessWidget {
   /// Creates a [TallyIndicator].
   const TallyIndicator({
     required this.state,
@@ -39,79 +40,40 @@ class TallyIndicator extends StatefulWidget {
   final TextStyle? style;
 
   @override
-  State<TallyIndicator> createState() => _TallyIndicatorState();
-}
-
-class _TallyIndicatorState extends State<TallyIndicator>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _breath = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 1600),
-    lowerBound: 0.55,
-  );
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _syncAnimation();
-  }
-
-  @override
-  void didUpdateWidget(TallyIndicator oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    _syncAnimation();
-  }
-
-  void _syncAnimation() {
-    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
-    if (widget.state == TallyState.live && !reduceMotion) {
-      if (!_breath.isAnimating) {
-        _breath.repeat(reverse: true);
-      }
-    } else {
-      _breath
-        ..stop()
-        ..value = 1;
-    }
-  }
-
-  @override
-  void dispose() {
-    _breath.dispose();
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final tokens = LensBridgeTokens.of(context);
-    final color = switch (widget.state) {
+    final color = switch (state) {
       TallyState.live => tokens.tally,
       TallyState.ready => tokens.healthy,
       TallyState.offline => theme.colorScheme.outline,
     };
-    final dot = switch (widget.state) {
+    final dot = switch (state) {
       TallyState.offline => BoxDecoration(
         shape: BoxShape.circle,
         border: Border.all(color: color, width: 2),
       ),
-      _ => BoxDecoration(shape: BoxShape.circle, color: color),
+      TallyState.live => BoxDecoration(
+        shape: BoxShape.circle,
+        color: color,
+        boxShadow: <BoxShadow>[
+          BoxShadow(color: color.withValues(alpha: 0.55), blurRadius: 6),
+        ],
+      ),
+      TallyState.ready => BoxDecoration(shape: BoxShape.circle, color: color),
     };
 
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
-        FadeTransition(
-          opacity: _breath,
-          child: Container(width: 10, height: 10, decoration: dot),
-        ),
+        Container(width: 10, height: 10, decoration: dot),
         const SizedBox(width: LensBridgeSpacing.sm),
         Flexible(
           child: Text(
-            widget.label,
+            label,
             overflow: TextOverflow.ellipsis,
-            style: (widget.style ?? theme.textTheme.labelLarge)?.copyWith(
-              color: widget.textColor ?? theme.colorScheme.onSurface,
+            style: (style ?? theme.textTheme.labelLarge)?.copyWith(
+              color: textColor ?? theme.colorScheme.onSurface,
             ),
           ),
         ),
