@@ -60,26 +60,32 @@ void main() {
       expect(find.text('60 fps'), findsOneWidget);
 
       // Select 0.5x Ultra-Wide lens and toggle Portrait Bokeh + Torch.
+      await tester.ensureVisible(find.text('0.5x'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('0.5x'));
       await tester.pump();
       expect(bridge.readTelemetry().activeZoomRatio, closeTo(0.5, 0.01));
 
+      await tester.ensureVisible(find.text('+0.5 EV'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('+0.5 EV'));
       await tester.pump();
       expect(bridge.readTelemetry().exposureEv, closeTo(0.5, 0.01));
 
-      await tester.tap(find.text('Torch Off'));
+      await tester.ensureVisible(find.text('Torch'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Torch'));
       await tester.pump();
       expect(bridge.readTelemetry().torchEnabled, isTrue);
 
-      await tester.ensureVisible(find.text('Portrait Bokeh'));
+      await tester.ensureVisible(find.text('Portrait blur'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Portrait Bokeh'));
+      await tester.tap(find.text('Portrait blur'));
       await tester.pumpAndSettle();
       expect(native.lastEffects.portraitBokeh, isTrue);
 
       // Navigate to Pair Phone and verify Samsung & Redmi USB discovery + QR.
-      await tester.tap(find.text('Pair Phone'));
+      await tester.tap(find.text('Pair phone'));
       await tester.pumpAndSettle();
       expect(find.text('Samsung Galaxy S24'), findsOneWidget);
       expect(find.text('Redmi Note 13 Pro'), findsOneWidget);
@@ -93,33 +99,33 @@ void main() {
       expect(native.lastEffects.deskViewTiltDeg, closeTo(34.0, 0.01));
 
       // Navigate to Extensions and activate CameraExtension + 1-click Mic.
-      await tester.tap(find.text('Extensions'));
+      await tester.tap(find.text('Setup'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Activate Camera Extension'));
+      await tester.tap(find.text('Turn on camera'));
       await tester.pumpAndSettle();
       expect(
-        find.textContaining('Active in macOS Camera Extensions'),
+        find.textContaining('On, and visible to video apps'),
         findsOneWidget,
       );
 
-      await tester.tap(find.text('1-Click Install Virtual Microphone'));
+      await tester.tap(find.text('Install microphone'));
       await tester.pumpAndSettle();
-      expect(find.text('Reinstall Virtual Microphone'), findsOneWidget);
+      expect(find.text('Reinstall microphone'), findsOneWidget);
 
       // Navigate to Diagnostics and toggle synthetic IOSurface feed.
       await tester.tap(find.text('Diagnostics'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Inject 30fps IOSurface Diagnostic Pattern'));
+      await tester.tap(find.text('Test pattern'));
       await tester.pumpAndSettle();
       expect(native.diagnosticEnabled, isTrue);
 
       // Switch to Compact Menu Bar Mode and back to Full Studio.
-      await tester.tap(find.text('Menu Bar Mode'));
+      await tester.tap(find.text('Compact view'));
       await tester.pumpAndSettle();
       expect(native.compactMode, isTrue);
-      expect(find.text('LensBridge Menu Bar'), findsOneWidget);
+      expect(find.text('Full window'), findsOneWidget);
 
-      await tester.tap(find.text('Full Studio'));
+      await tester.tap(find.text('Full window'));
       await tester.pumpAndSettle();
       expect(native.compactMode, isFalse);
     },
@@ -143,16 +149,26 @@ void main() {
       await tester.pumpWidget(buildTestApp(bridge: bridge, native: native));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('Pair Phone'));
+      await tester.tap(find.text('Pair phone'));
       await tester.pumpAndSettle();
-      expect(find.text('Active Phone Connection'), findsOneWidget);
-      expect(find.text('Galaxy S24 Ultra'), findsOneWidget);
-      expect(find.text('Open Preview'), findsOneWidget);
+      expect(find.text('Connected phone'), findsOneWidget);
+      // The sidebar names the phone too; check the connection card itself.
+      expect(
+        find.descendant(
+          of: find.ancestor(
+            of: find.text('Connected phone'),
+            matching: find.byType(Card),
+          ),
+          matching: find.text('Galaxy S24 Ultra'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('Open camera'), findsOneWidget);
 
-      await tester.tap(find.text('Extensions'));
+      await tester.tap(find.text('Setup'));
       await tester.pumpAndSettle();
       expect(
-        find.textContaining('Needs Team A94Y64M4JL Provisioning Profile'),
+        find.textContaining('A94Y64M4JL provisioning profile'),
         findsOneWidget,
       );
     },
@@ -201,13 +217,10 @@ void main() {
       await tester.pumpWidget(buildTestApp(bridge: bridge, native: native));
       await tester.pumpAndSettle();
 
-      expect(find.textContaining('Virtual Camera Inactive:'), findsOneWidget);
-      await tester.tap(find.text('Setup Virtual Camera'));
+      expect(find.text('Virtual camera is off'), findsOneWidget);
+      await tester.tap(find.text('Set up camera'));
       await tester.pumpAndSettle();
-      expect(
-        find.textContaining('1. LensBridge Camera System Extension'),
-        findsOneWidget,
-      );
+      expect(find.text('Turn on LensBridge Camera'), findsOneWidget);
     },
   );
 

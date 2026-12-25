@@ -33,16 +33,17 @@ class MacSystemIntegrationStatus {
 
   /// Human-readable status summary for onboarding cards.
   String get extensionStatusLabel => switch (cameraExtensionStatus) {
-    'active' => 'Active in macOS Camera Extensions',
-    'awaiting_user_approval' => 'Awaiting System Settings Approval',
-    'will_complete_after_reboot' => 'Will Activate After macOS Reboot',
+    'active' => 'On, and visible to video apps',
+    'awaiting_user_approval' => 'Waiting for your approval in System Settings',
+    'will_complete_after_reboot' => 'Turns on after you restart the Mac',
     'needs_provisioning_profile' =>
-      'Needs Team A94Y64M4JL Provisioning Profile (Run install_sysext.sh Release)',
-    'requires_applications_folder' ||
-    'ready_needs_applications_install' => 'Move to /Applications to Activate',
-    'not_bundled' => 'Not Bundled',
-    'error' => 'Activation Error (See Notice Above)',
-    _ => 'Bundled & Ready to Activate',
+      'Needs the team A94Y64M4JL provisioning profile. '
+          'Run install_sysext.sh Release',
+    'requires_applications_folder' || 'ready_needs_applications_install' =>
+      'Move LensBridge to Applications first',
+    'not_bundled' => 'Missing from this build',
+    'error' => "Couldn't turn on. See the message above",
+    _ => 'Ready to turn on',
   };
 
   /// Returns a copy with selected fields updated.

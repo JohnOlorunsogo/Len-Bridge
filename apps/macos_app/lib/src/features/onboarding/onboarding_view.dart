@@ -6,8 +6,7 @@ import 'package:lensbridge_ui/lensbridge_ui.dart';
 
 import '../../state/macos_studio_providers.dart';
 
-/// Guided setup screen for the video-first `CMIOExtension` Camera Extension
-/// and optional 1-click `LensBridgeAudio.driver` CoreAudio Virtual Microphone.
+/// Two setup steps: the camera extension, then the optional microphone.
 class OnboardingView extends ConsumerWidget {
   /// Creates an [OnboardingView].
   const OnboardingView({super.key});
@@ -21,195 +20,178 @@ class OnboardingView extends ConsumerWidget {
       macStudioProvider.select((MacStudioState s) => s.statusBanner),
     );
     final ctrl = ref.read(macStudioProvider.notifier);
-    final theme = Theme.of(context);
+    final cameraOn = integration.isCameraExtensionActive;
+    final micOn = integration.virtualMicInstalled;
 
     return SingleChildScrollView(
       padding: const EdgeInsets.all(LensBridgeSpacing.xl),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+      child: Align(
+        alignment: Alignment.topLeft,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 760),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Semantics(
+                header: true,
+                child: Text(
+                  'Set up this Mac',
+                  style: Theme.of(context).textTheme.headlineMedium,
+                ),
+              ),
+              const SizedBox(height: LensBridgeSpacing.sm),
+              Text(
+                'Video apps see your phone as a camera called LensBridge '
+                'Camera once step 1 is done.',
+                style: Theme.of(context).textTheme.bodyLarge,
+              ),
+              const SizedBox(height: LensBridgeSpacing.xl),
+              if (banner != null && banner.isNotEmpty) ...<Widget>[
+                StatusNotice(message: banner),
+                const SizedBox(height: LensBridgeSpacing.lg),
+              ],
+              _Step(
+                number: 1,
+                done: cameraOn,
+                title: 'Turn on LensBridge Camera',
+                status: integration.extensionStatusLabel,
+                body:
+                    'Adds LensBridge Camera to Zoom, FaceTime, Google Meet, '
+                    'OBS and QuickTime. macOS asks you to allow it in System '
+                    'Settings.',
+                actions: <Widget>[
+                  if (cameraOn)
+                    OutlinedButton(
+                      onPressed: () =>
+                          unawaited(ctrl.activateCameraExtension()),
+                      child: const Text('Check again'),
+                    )
+                  else
+                    FilledButton(
+                      onPressed: () =>
+                          unawaited(ctrl.activateCameraExtension()),
+                      child: const Text('Turn on camera'),
+                    ),
+                  TextButton(
+                    onPressed: () => unawaited(ctrl.openExtensionSettings()),
+                    child: const Text('Open System Settings'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: LensBridgeSpacing.lg),
+              _Step(
+                number: 2,
+                done: micOn,
+                title: 'Add the LensBridge microphone',
+                status: micOn
+                    ? 'Installed'
+                    : 'Optional. Video works without it',
+                body:
+                    "Sends the phone's microphone to video apps, in sync "
+                    'with the picture. Needs your administrator password.',
+                actions: <Widget>[
+                  if (micOn)
+                    OutlinedButton(
+                      onPressed: () =>
+                          unawaited(ctrl.installVirtualMicrophone()),
+                      child: const Text('Reinstall microphone'),
+                    )
+                  else
+                    FilledButton(
+                      onPressed: () =>
+                          unawaited(ctrl.installVirtualMicrophone()),
+                      child: const Text('Install microphone'),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _Step extends StatelessWidget {
+  const _Step({
+    required this.number,
+    required this.done,
+    required this.title,
+    required this.status,
+    required this.body,
+    required this.actions,
+  });
+
+  final int number;
+  final bool done;
+  final String title;
+  final String status;
+  final String body;
+  final List<Widget> actions;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final tokens = LensBridgeTokens.of(context);
+
+    return HairlineSectionCard(
+      padding: const EdgeInsets.all(LensBridgeSpacing.xl),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          if (banner != null && banner.isNotEmpty) ...<Widget>[
-            _StatusNoticeCard(message: banner),
-            const SizedBox(height: LensBridgeSpacing.lg),
-          ],
-          HairlineSectionCard(
-            title: '1. LensBridge Camera System Extension (CMIOExtension)',
+          Semantics(
+            label: done ? 'Step $number, done' : 'Step $number, to do',
+            excludeSemantics: true,
+            child: Container(
+              width: 36,
+              height: 36,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: done ? tokens.healthy : Colors.transparent,
+                border: done ? null : Border.all(color: scheme.outline),
+              ),
+              child: done
+                  ? Icon(Icons.check_rounded, size: 20, color: scheme.surface)
+                  : Text(
+                      '$number',
+                      style: LensBridgeTheme.tabularMetricStyle(
+                        theme.textTheme.titleSmall,
+                      ),
+                    ),
+            ),
+          ),
+          const SizedBox(width: LensBridgeSpacing.lg),
+          Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
+                Text(title, style: theme.textTheme.titleLarge),
+                const SizedBox(height: LensBridgeSpacing.xs),
                 Text(
-                  'Status: ${integration.extensionStatusLabel}',
+                  status,
                   style: theme.textTheme.titleSmall?.copyWith(
-                    fontWeight: FontWeight.w700,
+                    color: done ? tokens.healthy : scheme.onSurface,
                   ),
                 ),
                 const SizedBox(height: LensBridgeSpacing.sm),
                 Text(
-                  'Exposes "LensBridge Camera" natively to Zoom, FaceTime, '
-                  'Google Meet, OBS, and QuickTime via zero-copy IOSurface '
-                  'buffers signed under Team A94Y64M4JL.',
+                  body,
                   style: theme.textTheme.bodyMedium?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
+                    color: scheme.onSurfaceVariant,
                   ),
                 ),
                 const SizedBox(height: LensBridgeSpacing.lg),
                 Wrap(
                   spacing: LensBridgeSpacing.sm,
                   runSpacing: LensBridgeSpacing.sm,
-                  children: <Widget>[
-                    _OnboardingActionButton(
-                      icon: Icons.verified_user_outlined,
-                      label: integration.isCameraExtensionActive
-                          ? 'Re-Verify Extension'
-                          : 'Activate Camera Extension',
-                      primary: !integration.isCameraExtensionActive,
-                      onTap: () => unawaited(ctrl.activateCameraExtension()),
-                    ),
-                    _OnboardingActionButton(
-                      icon: Icons.settings_outlined,
-                      label: 'Open System Settings',
-                      onTap: () => unawaited(ctrl.openExtensionSettings()),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: LensBridgeSpacing.lg),
-          HairlineSectionCard(
-            title: '2. Optional Linked Virtual Microphone (CoreAudio HAL)',
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Text(
-                  integration.virtualMicInstalled
-                      ? 'Status: Installed (/Library/Audio/Plug-Ins/HAL/)'
-                      : 'Status: Optional — Video works immediately without it',
-                  style: theme.textTheme.titleSmall?.copyWith(
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: LensBridgeSpacing.sm),
-                Text(
-                  'Installs LensBridgeAudio.driver linked via '
-                  'DeviceLinkedCoreAudioDeviceUID for zero-drift 48 kHz Opus '
-                  'microphone audio and Zoom/Meet echo cancellation.',
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-                const SizedBox(height: LensBridgeSpacing.lg),
-                _OnboardingActionButton(
-                  icon: Icons.mic_none_rounded,
-                  label: integration.virtualMicInstalled
-                      ? 'Reinstall Virtual Microphone'
-                      : '1-Click Install Virtual Microphone',
-                  primary: !integration.virtualMicInstalled,
-                  onTap: () => unawaited(ctrl.installVirtualMicrophone()),
+                  children: actions,
                 ),
               ],
             ),
           ),
         ],
-      ),
-    );
-  }
-}
-
-class _StatusNoticeCard extends StatelessWidget {
-  const _StatusNoticeCard({required this.message});
-
-  final String message;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: scheme.primaryContainer,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: scheme.primary),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(LensBridgeSpacing.md),
-        child: Row(
-          children: <Widget>[
-            Icon(Icons.info_outline_rounded, color: scheme.onPrimaryContainer),
-            const SizedBox(width: LensBridgeSpacing.md),
-            Expanded(
-              child: Text(
-                message,
-                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                  color: scheme.onPrimaryContainer,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _OnboardingActionButton extends StatelessWidget {
-  const _OnboardingActionButton({
-    required this.icon,
-    required this.label,
-    required this.onTap,
-    this.primary = false,
-  });
-
-  final IconData icon;
-  final String label;
-  final VoidCallback onTap;
-  final bool primary;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final bg = primary ? scheme.primary : Colors.transparent;
-    final fg = primary ? scheme.onPrimary : scheme.onSurface;
-
-    return Semantics(
-      button: true,
-      label: label,
-      excludeSemantics: true,
-      child: Material(
-        color: bg,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-          side: BorderSide(color: primary ? scheme.primary : scheme.outline),
-        ),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(12),
-          onTap: onTap,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minWidth: 64, minHeight: 48),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(
-                horizontal: LensBridgeSpacing.lg,
-                vertical: LensBridgeSpacing.sm,
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Icon(icon, size: 18, color: fg),
-                  const SizedBox(width: LensBridgeSpacing.sm),
-                  Flexible(
-                    child: Text(
-                      label,
-                      style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                        color: fg,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
       ),
     );
   }

@@ -10,113 +10,103 @@ import 'package:qr_flutter/qr_flutter.dart';
 
 import '../../state/macos_studio_providers.dart';
 
-/// Wireless `Noise_XXpsk3` QR Pairing and Pure-Rust Wired USB/ADB discovery
-/// screen supporting Samsung Galaxy, Xiaomi/Redmi, and Google Pixel devices.
+/// Pairs a phone by QR code, and lists phones plugged in over USB.
 class PairingView extends ConsumerWidget {
   /// Creates a [PairingView].
   const PairingView({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final qrTicket = ref.watch(
-      macStudioProvider.select((MacStudioState s) => s.qrTicket),
-    );
-    final fingerprint = ref.watch(
-      macStudioProvider.select((MacStudioState s) => s.hostFingerprint),
-    );
-    final usbDevices = ref.watch(
-      macStudioProvider.select((MacStudioState s) => s.usbDevices),
-    );
-    final localIps = ref.watch(
-      macStudioProvider.select(
-        (MacStudioState s) => s.integrationStatus.localIpv4Addresses,
-      ),
-    );
-    final telemetry = ref.watch(
-      macStudioProvider.select((MacStudioState s) => s.telemetry),
-    );
+    final s = ref.watch(macStudioProvider);
     final ctrl = ref.read(macStudioProvider.notifier);
+    final telemetry = s.telemetry;
     final hasActivePhone =
         telemetry.pairedDeviceName != null &&
         telemetry.phase != ContinuityPhase.idle;
 
     return SingleChildScrollView(
       padding: const EdgeInsets.all(LensBridgeSpacing.xl),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          if (hasActivePhone) ...<Widget>[
-            _ActiveConnectionCard(
-              telemetry: telemetry,
-              onOpenStudio: () => context.go('/'),
-            ),
-            const SizedBox(height: LensBridgeSpacing.lg),
-          ],
-          _QrPairingCard(
-            ticket: qrTicket,
-            hostFingerprint: fingerprint,
-            localIps: localIps,
-            onRefreshTicket: () => unawaited(ctrl.regenerateQrTicket()),
+      child: Align(
+        alignment: Alignment.topLeft,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 920),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Semantics(
+                header: true,
+                child: Text(
+                  'Pair a phone',
+                  style: Theme.of(context).textTheme.headlineMedium,
+                ),
+              ),
+              const SizedBox(height: LensBridgeSpacing.lg),
+              if (hasActivePhone) ...<Widget>[
+                _ConnectedPhoneCard(
+                  telemetry: telemetry,
+                  onOpenCamera: () => context.go('/'),
+                ),
+                const SizedBox(height: LensBridgeSpacing.lg),
+              ],
+              _QrCard(
+                ticket: s.qrTicket,
+                fingerprint: s.hostFingerprint,
+                localIps: s.integrationStatus.localIpv4Addresses,
+                onNewCode: () => unawaited(ctrl.regenerateQrTicket()),
+              ),
+              const SizedBox(height: LensBridgeSpacing.lg),
+              _UsbCard(
+                devices: s.usbDevices,
+                onRescan: () => unawaited(ctrl.refreshUsbDevices()),
+              ),
+            ],
           ),
-          const SizedBox(height: LensBridgeSpacing.lg),
-          _WiredUsbDiscoveryCard(
-            devices: usbDevices,
-            onRescan: () => unawaited(ctrl.refreshUsbDevices()),
-          ),
-        ],
+        ),
       ),
     );
   }
 }
 
-class _ActiveConnectionCard extends StatelessWidget {
-  const _ActiveConnectionCard({
+class _ConnectedPhoneCard extends StatelessWidget {
+  const _ConnectedPhoneCard({
     required this.telemetry,
-    required this.onOpenStudio,
+    required this.onOpenCamera,
   });
 
   final TelemetrySnapshot telemetry;
-  final VoidCallback onOpenStudio;
+  final VoidCallback onOpenCamera;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final peer = telemetry.pairedDeviceName ?? 'Android Camera';
-    final String statusText;
-    if (!telemetry.phase.isStreaming) {
-      statusText = 'Connected (Standby) · ${telemetry.transport.label}';
-    } else if (telemetry.receivedFps > 0) {
-      statusText =
-          'Live · ${telemetry.transport.label} · '
-          '${telemetry.receivedFps.toStringAsFixed(0)} fps';
-    } else {
-      statusText =
-          'Streaming · ${telemetry.transport.label} · waiting for video';
-    }
+    final phone = telemetry.pairedDeviceName ?? 'Android phone';
+    final link = telemetry.transport.label;
+    final (TallyState tally, String status) = !telemetry.phase.isStreaming
+        ? (TallyState.ready, 'Connected over $link, waiting for an app')
+        : telemetry.receivedFps > 0
+        ? (
+            TallyState.live,
+            'Live over $link, '
+                '${telemetry.receivedFps.toStringAsFixed(0)} fps',
+          )
+        : (TallyState.live, 'Starting over $link, waiting for video');
 
     return HairlineSectionCard(
-      title: 'Active Phone Connection',
-      trailing: _PairingActionButton(
-        icon: Icons.videocam_outlined,
-        label: 'Open Preview',
-        semanticLabel: 'Open live Studio preview for $peer',
-        onTap: onOpenStudio,
+      title: 'Connected phone',
+      trailing: FilledButton.icon(
+        onPressed: onOpenCamera,
+        icon: const Icon(Icons.videocam_outlined, size: 18),
+        label: const Text('Open camera'),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          Text(
-            peer,
-            style: theme.textTheme.titleMedium?.copyWith(
-              fontWeight: FontWeight.w700,
-            ),
-          ),
+          Text(phone, style: theme.textTheme.titleLarge),
           const SizedBox(height: LensBridgeSpacing.xs),
-          Text(
-            statusText,
-            style: theme.textTheme.bodyMedium?.copyWith(
-              color: theme.colorScheme.onSurfaceVariant,
-            ),
+          TallyIndicator(
+            state: tally,
+            label: status,
+            style: theme.textTheme.bodyMedium,
           ),
         ],
       ),
@@ -124,97 +114,119 @@ class _ActiveConnectionCard extends StatelessWidget {
   }
 }
 
-class _QrPairingCard extends StatelessWidget {
-  const _QrPairingCard({
+class _QrCard extends StatelessWidget {
+  const _QrCard({
     required this.ticket,
-    required this.hostFingerprint,
+    required this.fingerprint,
     required this.localIps,
-    required this.onRefreshTicket,
+    required this.onNewCode,
   });
 
   final QrPairingTicket? ticket;
-  final String hostFingerprint;
+  final String fingerprint;
   final List<String> localIps;
-  final VoidCallback onRefreshTicket;
+  final VoidCallback onNewCode;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final tokens = LensBridgeTokens.of(context);
     final qrUri = ticket?.qrUri ?? 'lensbridge://pair?d=initializing';
-    final ipSummary = localIps.join(' · ');
+    final steps = <String>[
+      'Open LensBridge on your Android phone.',
+      'Tap the scan button at the top.',
+      'Point the phone at this code.',
+    ];
 
-    return HairlineSectionCard(
-      title: 'Wireless QR Pairing (Noise_XXpsk3 Mutual Auth)',
-      trailing: _PairingActionButton(
-        icon: Icons.refresh_rounded,
-        label: 'New QR',
-        semanticLabel: 'Generate a fresh 5-minute QR pairing ticket',
-        onTap: onRefreshTicket,
+    final code = Semantics(
+      image: true,
+      label: 'Pairing QR code for this Mac, fingerprint $fingerprint',
+      excludeSemantics: true,
+      child: Container(
+        padding: const EdgeInsets.all(LensBridgeSpacing.lg),
+        decoration: BoxDecoration(
+          color: const Color(0xFFFFFFFF),
+          borderRadius: BorderRadius.circular(LensBridgeRadii.panel),
+          border: Border.all(color: tokens.focusMark, width: 3),
+        ),
+        child: QrImageView(
+          data: qrUri,
+          size: 196,
+          backgroundColor: const Color(0xFFFFFFFF),
+        ),
       ),
-      child: Wrap(
-        spacing: LensBridgeSpacing.xl,
-        runSpacing: LensBridgeSpacing.lg,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        children: <Widget>[
-          Semantics(
-            image: true,
-            label:
-                'LensBridge encrypted pairing QR code for Mac fingerprint '
-                '$hostFingerprint',
-            excludeSemantics: true,
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: const Color(0xFFFFFFFF),
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: theme.colorScheme.outlineVariant),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.all(LensBridgeSpacing.md),
-                child: QrImageView(
-                  data: qrUri,
-                  size: 184,
-                  backgroundColor: const Color(0xFFFFFFFF),
-                ),
-              ),
-            ),
-          ),
-          ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 460),
-            child: Column(
+    );
+
+    final instructions = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        Text('Scan with your phone', style: theme.textTheme.headlineSmall),
+        const SizedBox(height: LensBridgeSpacing.md),
+        for (var i = 0; i < steps.length; i++)
+          Padding(
+            padding: const EdgeInsets.only(bottom: LensBridgeSpacing.sm),
+            child: Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                Text(
-                  'Scan with LensBridge on Samsung or Redmi',
-                  style: theme.textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w700,
+                SizedBox(
+                  width: 24,
+                  child: Text(
+                    '${i + 1}.',
+                    style: LensBridgeTheme.tabularMetricStyle(
+                      theme.textTheme.bodyLarge,
+                    ).copyWith(fontWeight: FontWeight.w600),
                   ),
                 ),
-                const SizedBox(height: LensBridgeSpacing.sm),
-                Text(
-                  'Binds a 256-bit ephemeral secret to both X25519 static keys '
-                  'so rogue Wi-Fi peers cannot intercept your camera feed. '
-                  'Subsequent reconnects complete in 1-RTT via Noise_IK + BLE.',
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-                const SizedBox(height: LensBridgeSpacing.md),
-                Text(
-                  'Mac Key Fingerprint: $hostFingerprint · Endpoints: $ipSummary',
-                  style: LensBridgeTheme.tabularMetricStyle(
-                    theme.textTheme.labelMedium,
-                  ),
-                ),
-                const SizedBox(height: LensBridgeSpacing.md),
-                _PairingActionButton(
-                  icon: Icons.copy_rounded,
-                  label: 'Copy Pairing URI',
-                  semanticLabel: 'Copy pairing URI to clipboard',
-                  onTap: () =>
-                      unawaited(Clipboard.setData(ClipboardData(text: qrUri))),
+                Expanded(
+                  child: Text(steps[i], style: theme.textTheme.bodyLarge),
                 ),
               ],
             ),
+          ),
+        const SizedBox(height: LensBridgeSpacing.sm),
+        Text(
+          'The code works for 5 minutes. After that, the phone reconnects '
+          'on its own.',
+          style: theme.textTheme.bodySmall,
+        ),
+        const SizedBox(height: LensBridgeSpacing.md),
+        Wrap(
+          spacing: LensBridgeSpacing.sm,
+          runSpacing: LensBridgeSpacing.sm,
+          children: <Widget>[
+            OutlinedButton.icon(
+              onPressed: onNewCode,
+              icon: const Icon(Icons.refresh_rounded, size: 18),
+              label: const Text('New code'),
+            ),
+            TextButton.icon(
+              onPressed: () =>
+                  unawaited(Clipboard.setData(ClipboardData(text: qrUri))),
+              icon: const Icon(Icons.copy_rounded, size: 18),
+              label: const Text('Copy pairing link'),
+            ),
+          ],
+        ),
+        const SizedBox(height: LensBridgeSpacing.md),
+        Text(
+          'Mac fingerprint $fingerprint\n${localIps.join(', ')}',
+          style: LensBridgeTheme.tabularMetricStyle(theme.textTheme.bodySmall),
+        ),
+      ],
+    );
+
+    return HairlineSectionCard(
+      padding: const EdgeInsets.all(LensBridgeSpacing.xl),
+      child: Wrap(
+        spacing: LensBridgeSpacing.xxl,
+        runSpacing: LensBridgeSpacing.xl,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: <Widget>[
+          code,
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 440),
+            child: instructions,
           ),
         ],
       ),
@@ -222,8 +234,8 @@ class _QrPairingCard extends StatelessWidget {
   }
 }
 
-class _WiredUsbDiscoveryCard extends StatelessWidget {
-  const _WiredUsbDiscoveryCard({required this.devices, required this.onRescan});
+class _UsbCard extends StatelessWidget {
+  const _UsbCard({required this.devices, required this.onRescan});
 
   final List<DiscoveredPeer> devices;
   final VoidCallback onRescan;
@@ -231,139 +243,57 @@ class _WiredUsbDiscoveryCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-
-    return HairlineSectionCard(
-      title: 'Zero-ADB Wired USB & AOA 2.0 Devices',
-      trailing: _PairingActionButton(
-        icon: Icons.usb_rounded,
-        label: 'Rescan USB',
-        semanticLabel: 'Rescan attached Android USB and ADB phones',
-        onTap: onRescan,
-      ),
-      child: devices.isEmpty
-          ? Text(
-              'Plug in your Samsung, Redmi, or Android phone via USB-C for '
-              'sub-40 ms 1080p60 / 4K60 wired streaming with zero Wi-Fi jitter.',
-              style: theme.textTheme.bodyMedium?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-            )
-          : Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                for (var i = 0; i < devices.length; i++) ...<Widget>[
-                  if (i > 0) const SizedBox(height: LensBridgeSpacing.sm),
-                  _UsbPeerTile(peer: devices[i]),
-                ],
-              ],
-            ),
-    );
-  }
-}
-
-class _UsbPeerTile extends StatelessWidget {
-  const _UsbPeerTile({required this.peer});
-
-  final DiscoveredPeer peer;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
     final scheme = theme.colorScheme;
 
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: scheme.outlineVariant),
+    return HairlineSectionCard(
+      title: 'Connect with a cable',
+      description:
+          'Turn on USB debugging on the phone and plug it in. A cable is '
+          'steadier than Wi-Fi and charges the phone.',
+      trailing: OutlinedButton.icon(
+        onPressed: onRescan,
+        icon: const Icon(Icons.usb_rounded, size: 18),
+        label: const Text('Rescan'),
       ),
-      child: Padding(
-        padding: const EdgeInsets.all(LensBridgeSpacing.md),
-        child: Row(
-          children: <Widget>[
-            Icon(Icons.phone_android_rounded, color: scheme.primary),
-            const SizedBox(width: LensBridgeSpacing.md),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Text(
-                    peer.displayName,
-                    style: theme.textTheme.titleSmall?.copyWith(
-                      fontWeight: FontWeight.w600,
+      child: devices.isEmpty
+          ? Row(
+              children: <Widget>[
+                const BrandIllustration(BrandIllustrationKind.cable, width: 96),
+                const SizedBox(width: LensBridgeSpacing.lg),
+                Expanded(
+                  child: Text(
+                    'No phone plugged in.',
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: scheme.onSurfaceVariant,
                     ),
                   ),
-                  Text(
-                    '${peer.transport} · ${peer.endpoint}',
-                    style: LensBridgeTheme.tabularMetricStyle(
-                      theme.textTheme.bodySmall,
-                    ).copyWith(color: scheme.onSurfaceVariant),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _PairingActionButton extends StatelessWidget {
-  const _PairingActionButton({
-    required this.icon,
-    required this.label,
-    required this.semanticLabel,
-    required this.onTap,
-  });
-
-  final IconData icon;
-  final String label;
-  final String semanticLabel;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Semantics(
-      button: true,
-      label: semanticLabel,
-      excludeSemantics: true,
-      child: Material(
-        color: Colors.transparent,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-          side: BorderSide(color: scheme.outline),
-        ),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(12),
-          onTap: onTap,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minWidth: 56, minHeight: 48),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(
-                horizontal: LensBridgeSpacing.md,
-                vertical: LensBridgeSpacing.sm,
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Icon(icon, size: 18, color: scheme.onSurface),
-                  const SizedBox(width: 6),
-                  Flexible(
-                    child: Text(
-                      label,
-                      style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                        color: scheme.onSurface,
-                        fontWeight: FontWeight.w600,
+                ),
+              ],
+            )
+          : Column(
+              children: <Widget>[
+                for (var i = 0; i < devices.length; i++) ...<Widget>[
+                  if (i > 0) const Divider(),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: Icon(
+                      Icons.phone_android_rounded,
+                      color: scheme.onSurface,
+                    ),
+                    title: Text(
+                      devices[i].displayName,
+                      style: theme.textTheme.titleSmall,
+                    ),
+                    subtitle: Text(
+                      '${devices[i].transport}, ${devices[i].endpoint}',
+                      style: LensBridgeTheme.tabularMetricStyle(
+                        theme.textTheme.bodySmall,
                       ),
                     ),
                   ),
                 ],
-              ),
+              ],
             ),
-          ),
-        ),
-      ),
     );
   }
 }

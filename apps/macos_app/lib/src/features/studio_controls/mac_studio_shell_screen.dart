@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:lensbridge_ffi/lensbridge_ffi.dart';
 import 'package:lensbridge_ui/lensbridge_ui.dart';
 
 import '../../state/macos_studio_providers.dart';
@@ -12,87 +13,91 @@ import '../onboarding/onboarding_view.dart';
 import '../pairing/pairing_view.dart';
 import 'studio_controls_view.dart';
 
-/// Top-level sections inside the LensBridge macOS Studio application.
+/// Top-level sections of the Mac app.
 enum MacStudioSection {
-  /// Live zero-copy preview, optical lenses, and Continuity effects.
-  studio('/', 'Studio', Icons.videocam_outlined),
+  /// Live preview, lens and effects.
+  studio('/', 'Camera', Icons.videocam_outlined),
 
-  /// `Noise_XXpsk3` QR pairing and wired USB/ADB discovery.
-  pairing('/pairing', 'Pair Phone', Icons.qr_code_2_rounded),
+  /// QR pairing and USB phones.
+  pairing('/pairing', 'Pair phone', Icons.qr_code_2_rounded),
 
-  /// `0.5x` Ultra-Wide Desk View perspective calibrator.
+  /// Desk View tilt calibration.
   deskView('/desk-view', 'Desk View', Icons.table_restaurant_outlined),
 
-  /// `CMIOExtension` System Settings & 1-click Virtual Mic installer.
-  onboarding('/onboarding', 'Extensions', Icons.extension_outlined),
+  /// Camera extension and microphone setup.
+  onboarding('/onboarding', 'Setup', Icons.task_alt_rounded),
 
-  /// CoreMediaIO DAL demand, latency, and synthetic `IOSurface` diagnostics.
-  diagnostics('/diagnostics', 'Diagnostics', Icons.analytics_outlined);
+  /// Stream and CoreMediaIO internals.
+  diagnostics('/diagnostics', 'Diagnostics', Icons.monitor_heart_outlined);
 
   const MacStudioSection(this.route, this.label, this.icon);
 
-  /// Declarative `go_router` path.
+  /// `go_router` path.
   final String route;
 
-  /// Accessible navigation label.
+  /// Navigation label.
   final String label;
 
-  /// Leading Material 3 icon.
+  /// Navigation icon.
   final IconData icon;
 }
 
-/// Adaptive macOS Studio shell rendering a vertical sidebar on desktop widths
-/// (`>= 760 dp`) and a wrapped navigation header on compact widths.
+/// The Mac window: a sidebar at desktop widths (`>= 760`), a top bar below.
 class MacStudioShellScreen extends ConsumerWidget {
   /// Creates a [MacStudioShellScreen].
   const MacStudioShellScreen({required this.section, super.key});
 
-  /// Active navigation section.
+  /// Section being shown.
   final MacStudioSection section;
+
+  /// Width at which the sidebar appears.
+  static const double sidebarBreakpoint = 760;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final ctrl = ref.read(macStudioProvider.notifier);
+    final telemetry = ref.watch(
+      macStudioProvider.select((MacStudioState s) => s.telemetry),
+    );
 
-    final bodyContent = switch (section) {
+    final body = switch (section) {
       MacStudioSection.studio => const StudioControlsView(),
       MacStudioSection.pairing => const PairingView(),
       MacStudioSection.deskView => const DeskViewCalibratorView(),
       MacStudioSection.onboarding => const OnboardingView(),
       MacStudioSection.diagnostics => const DiagnosticsView(),
     };
+    void select(MacStudioSection next) => context.go(next.route);
+    void compact() {
+      unawaited(ctrl.setCompactWindowMode(compact: true));
+      context.go('/popover');
+    }
 
     return Scaffold(
       body: SafeArea(
         child: LayoutBuilder(
           builder: (BuildContext context, BoxConstraints constraints) {
-            final isWide = constraints.maxWidth >= 760;
-            if (isWide) {
+            if (constraints.maxWidth >= sidebarBreakpoint) {
               return Row(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: <Widget>[
-                  _DesktopSidebar(
+                  _Sidebar(
                     active: section,
-                    onSelect: (MacStudioSection next) => context.go(next.route),
-                    onCompactMode: () {
-                      unawaited(ctrl.setCompactWindowMode(compact: true));
-                      context.go('/popover');
-                    },
+                    telemetry: telemetry,
+                    onSelect: select,
+                    onCompact: compact,
                   ),
                   const VerticalDivider(width: 1),
-                  Expanded(child: bodyContent),
+                  Expanded(child: body),
                 ],
               );
             }
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
-                _CompactTopNav(
-                  active: section,
-                  onSelect: (MacStudioSection next) => context.go(next.route),
-                ),
+                _TopBar(active: section, onSelect: select),
                 const Divider(height: 1),
-                Expanded(child: bodyContent),
+                Expanded(child: body),
               ],
             );
           },
@@ -102,7 +107,7 @@ class MacStudioShellScreen extends ConsumerWidget {
   }
 }
 
-/// Floating compact Menu Bar controls window (`/popover`).
+/// The small floating controls window.
 class MacCompactPopoverScreen extends ConsumerWidget {
   /// Creates a [MacCompactPopoverScreen].
   const MacCompactPopoverScreen({super.key});
@@ -110,36 +115,33 @@ class MacCompactPopoverScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final ctrl = ref.read(macStudioProvider.notifier);
-    final scheme = Theme.of(context).colorScheme;
-
     return Scaffold(
       body: SafeArea(
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
             Padding(
-              padding: const EdgeInsets.all(LensBridgeSpacing.md),
-              child: Wrap(
-                alignment: WrapAlignment.spaceBetween,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                spacing: LensBridgeSpacing.sm,
-                runSpacing: LensBridgeSpacing.sm,
+              padding: const EdgeInsets.fromLTRB(
+                LensBridgeSpacing.lg,
+                LensBridgeSpacing.md,
+                LensBridgeSpacing.sm,
+                LensBridgeSpacing.md,
+              ),
+              child: Row(
                 children: <Widget>[
-                  Text(
-                    'LensBridge Menu Bar',
-                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                      fontWeight: FontWeight.w700,
+                  const Expanded(
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: LensBridgeWordmark(markSize: 24),
                     ),
                   ),
-                  _NavActionPill(
-                    icon: Icons.open_in_full_rounded,
-                    label: 'Full Studio',
-                    selected: false,
-                    borderColor: scheme.outline,
-                    onTap: () {
+                  TextButton.icon(
+                    onPressed: () {
                       unawaited(ctrl.setCompactWindowMode(compact: false));
                       context.go('/');
                     },
+                    icon: const Icon(Icons.open_in_full_rounded, size: 18),
+                    label: const Text('Full window'),
                   ),
                 ],
               ),
@@ -153,77 +155,104 @@ class MacCompactPopoverScreen extends ConsumerWidget {
   }
 }
 
-class _DesktopSidebar extends StatelessWidget {
-  const _DesktopSidebar({
+class _Sidebar extends StatelessWidget {
+  const _Sidebar({
     required this.active,
+    required this.telemetry,
     required this.onSelect,
-    required this.onCompactMode,
+    required this.onCompact,
   });
 
   final MacStudioSection active;
+  final TelemetrySnapshot telemetry;
   final ValueChanged<MacStudioSection> onSelect;
-  final VoidCallback onCompactMode;
+  final VoidCallback onCompact;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
+    final phone = telemetry.pairedDeviceName;
+    final (TallyState tally, String status) = switch (telemetry.phase) {
+      _ when phone == null => (TallyState.offline, 'No phone connected'),
+      ContinuityPhase.streamingUsb ||
+      ContinuityPhase.streamingWifi ||
+      ContinuityPhase.failoverHandover => (TallyState.live, 'Live'),
+      ContinuityPhase.armed => (TallyState.ready, 'Ready'),
+      _ => (TallyState.offline, 'Offline'),
+    };
 
-    return SizedBox(
-      width: 224,
-      child: Padding(
-        padding: const EdgeInsets.all(LensBridgeSpacing.lg),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            Text(
-              'LensBridge',
-              style: theme.textTheme.titleLarge?.copyWith(
-                fontWeight: FontWeight.w800,
+    return ColoredBox(
+      color: theme.colorScheme.surfaceContainerLow,
+      child: SizedBox(
+        width: 236,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(
+            LensBridgeSpacing.md,
+            LensBridgeSpacing.xl,
+            LensBridgeSpacing.md,
+            LensBridgeSpacing.lg,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              const Padding(
+                padding: EdgeInsets.symmetric(horizontal: LensBridgeSpacing.sm),
+                child: LensBridgeWordmark(),
               ),
-            ),
-            const SizedBox(height: LensBridgeSpacing.xs),
-            Text(
-              'Continuity Camera',
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: scheme.onSurfaceVariant,
-              ),
-            ),
-            const SizedBox(height: LensBridgeSpacing.xl),
-            Expanded(
-              child: SingleChildScrollView(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
+              const SizedBox(height: LensBridgeSpacing.xl),
+              Expanded(
+                child: ListView(
                   children: <Widget>[
-                    for (final item in MacStudioSection.values) ...<Widget>[
-                      _NavActionPill(
-                        icon: item.icon,
-                        label: item.label,
-                        selected: item == active,
-                        onTap: () => onSelect(item),
+                    for (final item in MacStudioSection.values)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 2),
+                        child: _NavItem(
+                          section: item,
+                          selected: item == active,
+                          onTap: () => onSelect(item),
+                        ),
                       ),
-                      const SizedBox(height: LensBridgeSpacing.sm),
-                    ],
                   ],
                 ),
               ),
-            ),
-            _NavActionPill(
-              icon: Icons.picture_in_picture_alt_rounded,
-              label: 'Menu Bar Mode',
-              selected: false,
-              borderColor: scheme.outline,
-              onTap: onCompactMode,
-            ),
-          ],
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(LensBridgeSpacing.md),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      TallyIndicator(state: tally, label: status),
+                      if (phone != null) ...<Widget>[
+                        const SizedBox(height: LensBridgeSpacing.xs),
+                        Text(phone, style: theme.textTheme.titleSmall),
+                        Text(
+                          telemetry.transport.label,
+                          style: theme.textTheme.bodySmall,
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: LensBridgeSpacing.sm),
+              TextButton.icon(
+                onPressed: onCompact,
+                icon: const Icon(
+                  Icons.picture_in_picture_alt_rounded,
+                  size: 18,
+                ),
+                label: const Text('Compact view'),
+              ),
+            ],
+          ),
         ),
       ),
     );
   }
 }
 
-class _CompactTopNav extends StatelessWidget {
-  const _CompactTopNav({required this.active, required this.onSelect});
+class _TopBar extends StatelessWidget {
+  const _TopBar({required this.active, required this.onSelect});
 
   final MacStudioSection active;
   final ValueChanged<MacStudioSection> onSelect;
@@ -233,13 +262,17 @@ class _CompactTopNav extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.all(LensBridgeSpacing.md),
       child: Wrap(
-        spacing: LensBridgeSpacing.sm,
-        runSpacing: LensBridgeSpacing.sm,
+        spacing: LensBridgeSpacing.xs,
+        runSpacing: LensBridgeSpacing.xs,
+        crossAxisAlignment: WrapCrossAlignment.center,
         children: <Widget>[
+          const Padding(
+            padding: EdgeInsets.only(right: LensBridgeSpacing.md),
+            child: LensBridgeMark(size: 28, semanticLabel: 'LensBridge'),
+          ),
           for (final item in MacStudioSection.values)
-            _NavActionPill(
-              icon: item.icon,
-              label: item.label,
+            _NavItem(
+              section: item,
               selected: item == active,
               onTap: () => onSelect(item),
             ),
@@ -249,64 +282,72 @@ class _CompactTopNav extends StatelessWidget {
   }
 }
 
-class _NavActionPill extends StatelessWidget {
-  const _NavActionPill({
-    required this.icon,
-    required this.label,
+/// A navigation row: the selected one is raised with a focus-mark tick.
+class _NavItem extends StatelessWidget {
+  const _NavItem({
+    required this.section,
     required this.selected,
     required this.onTap,
-    this.borderColor,
   });
 
-  final IconData icon;
-  final String label;
+  final MacStudioSection section;
   final bool selected;
   final VoidCallback onTap;
-  final Color? borderColor;
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final bg = selected ? scheme.primary : Colors.transparent;
-    final fg = selected ? scheme.onPrimary : scheme.onSurface;
-    final border =
-        borderColor ?? (selected ? scheme.primary : scheme.outlineVariant);
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final tokens = LensBridgeTokens.of(context);
 
     return Semantics(
       button: true,
       selected: selected,
-      label: '$label navigation tab',
+      label: section.label,
       excludeSemantics: true,
       child: Material(
-        color: bg,
+        color: selected ? scheme.surfaceContainer : Colors.transparent,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-          side: BorderSide(color: border),
+          borderRadius: BorderRadius.circular(LensBridgeRadii.control),
+          side: BorderSide(
+            color: selected ? scheme.outlineVariant : Colors.transparent,
+          ),
         ),
         child: InkWell(
-          borderRadius: BorderRadius.circular(12),
+          borderRadius: BorderRadius.circular(LensBridgeRadii.control),
           onTap: onTap,
           child: ConstrainedBox(
-            constraints: const BoxConstraints(minWidth: 56, minHeight: 48),
+            constraints: const BoxConstraints(minHeight: 48, minWidth: 48),
             child: Padding(
               padding: const EdgeInsets.symmetric(
-                horizontal: LensBridgeSpacing.md,
-                vertical: LensBridgeSpacing.sm,
+                horizontal: LensBridgeSpacing.sm,
               ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
-                  Icon(icon, size: 18, color: fg),
+                  AnimatedContainer(
+                    duration: const Duration(milliseconds: 160),
+                    width: 3,
+                    height: 18,
+                    decoration: BoxDecoration(
+                      color: selected ? tokens.focusMark : Colors.transparent,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
                   const SizedBox(width: LensBridgeSpacing.sm),
+                  Icon(section.icon, size: 20, color: scheme.onSurface),
+                  const SizedBox(width: LensBridgeSpacing.md),
                   Flexible(
                     child: Text(
-                      label,
-                      style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                        color: fg,
-                        fontWeight: FontWeight.w600,
+                      section.label,
+                      style: theme.textTheme.labelLarge?.copyWith(
+                        fontWeight: selected
+                            ? FontWeight.w600
+                            : FontWeight.w500,
                       ),
                     ),
                   ),
+                  const SizedBox(width: LensBridgeSpacing.sm),
                 ],
               ),
             ),

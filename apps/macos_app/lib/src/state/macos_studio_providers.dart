@@ -245,9 +245,7 @@ class MacStudioController extends Notifier<MacStudioState> {
     await _bleSub?.cancel();
     _bleSub = native.bleProximityEndpoints.listen((String json) {
       try {
-        bridge.ingestBleProximityPayload(
-          Uint8List.fromList(utf8.encode(json)),
-        );
+        bridge.ingestBleProximityPayload(Uint8List.fromList(utf8.encode(json)));
       } on Object catch (e) {
         _log.fine('Ignoring malformed BLE proximity record: $e');
       }
@@ -294,7 +292,9 @@ class MacStudioController extends Notifier<MacStudioState> {
     final encoded = jsonEncode(keys);
     if (encoded == _savedTrustedPhonesJson) return;
     _savedTrustedPhonesJson = encoded;
-    await ref.read(secureKeyVaultProvider).writeSecret(_keyTrustedPhones, encoded);
+    await ref
+        .read(secureKeyVaultProvider)
+        .writeSecret(_keyTrustedPhones, encoded);
   }
 
   String _resolveLocalHostName() {
@@ -418,7 +418,7 @@ class MacStudioController extends Notifier<MacStudioState> {
     state = state.copyWith(
       integrationStatus: integration,
       qrTicket: ticket,
-      statusBanner: 'Generated fresh 5-minute encrypted QR pairing ticket.',
+      statusBanner: 'New pairing code ready. It works for 5 minutes.',
     );
   }
 
@@ -504,8 +504,8 @@ class MacStudioController extends Notifier<MacStudioState> {
       previewTextureId: texId,
       diagnosticFeedEnabled: next,
       statusBanner: next
-          ? 'Streaming 30fps IOSurface diagnostic feed to LensBridge Camera.'
-          : 'Stopped diagnostic studio feed.',
+          ? 'Sending the test pattern to LensBridge Camera.'
+          : 'Test pattern stopped.',
     );
   }
 

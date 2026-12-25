@@ -2,9 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:lensbridge_ffi/lensbridge_ffi.dart';
 import 'package:lensbridge_ui/lensbridge_ui.dart';
 
-/// Zero-copy `FlutterTexture` preview viewport sharing `IOSurface` frames
-/// directly from `VideoToolbox` / `FrameProcessorPipeline` without copying
-/// pixel bytes into the Dart heap.
+/// The phone's picture as the Mac receives it, in viewfinder glass. The
+/// `Texture` shares `IOSurface` frames with no copy into Dart.
 class LivePreviewCard extends StatelessWidget {
   /// Creates a [LivePreviewCard].
   const LivePreviewCard({
@@ -16,219 +15,197 @@ class LivePreviewCard extends StatelessWidget {
     super.key,
   });
 
-  /// Registered `FlutterTexture` ID (`< 0` renders standby studio slate).
+  /// Registered `FlutterTexture` ID (`<= 0` shows the standby slate).
   final int textureId;
 
-  /// Current Continuity session & camera telemetry.
+  /// Session and camera telemetry.
   final TelemetrySnapshot telemetry;
 
-  /// Whether the synthetic `IOSurface` diagnostic pattern is running.
+  /// Whether the test pattern is running.
   final bool diagnosticActive;
 
-  /// Whether to overlay Desk View trapezoid framing guides.
+  /// Whether to draw the Desk View framing guide.
   final bool showDeskViewGuides;
 
-  /// Callback toggling the `IOSurface` diagnostic test stream.
+  /// Starts or stops the test pattern.
   final VoidCallback onToggleDiagnostic;
 
   @override
   Widget build(BuildContext context) {
-    final hasLiveSurface =
+    final live =
         textureId > 0 && (telemetry.phase.isStreaming || diagnosticActive);
-    final peerLabel = telemetry.pairedDeviceName ?? 'Awaiting Android Camera';
-    final formatLabel =
-        '${telemetry.requestedWidth}x${telemetry.requestedHeight}'
-        '@${telemetry.requestedFps}';
+    final consumers = telemetry.cmioConsumerCount;
+    final consumersLabel = switch (consumers) {
+      0 => 'No app using the camera',
+      1 => 'Used by 1 app',
+      _ => 'Used by $consumers apps',
+    };
 
-    return HairlineSectionCard(
-      title: 'Zero-Copy IOSurface Preview · $peerLabel',
-      trailing: _DiagnosticTogglePill(
+    return ViewfinderFrame(
+      live: live,
+      liveLabel: diagnosticActive ? 'Test pattern' : 'Live',
+      topTrailing: _GlassToggle(
+        label: diagnosticActive ? 'Stop test' : 'Test pattern',
         active: diagnosticActive,
         onTap: onToggleDiagnostic,
       ),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxHeight: 260),
-          child: AspectRatio(
-            aspectRatio: 16 / 9,
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(12),
-              child: Stack(
-                fit: StackFit.expand,
-                children: <Widget>[
-                  if (hasLiveSurface)
-                    Texture(textureId: textureId)
-                  else
-                    _StandbySlateBackdrop(
-                      peerLabel: peerLabel,
-                      formatLabel: formatLabel,
-                      consumerCount: telemetry.cmioConsumerCount,
-                    ),
-                  if (showDeskViewGuides) const _DeskViewGuideOverlay(),
-                ],
-              ),
+      osdLeading: Text(
+        '${telemetry.requestedWidth}×${telemetry.requestedHeight}  '
+        '${telemetry.requestedFps}p',
+      ),
+      osdTrailing: Text(consumersLabel),
+      child: Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          if (live)
+            Texture(textureId: textureId)
+          else
+            _StandbySlate(
+              phone: telemetry.pairedDeviceName,
+              connected: telemetry.phase != ContinuityPhase.idle,
             ),
-          ),
-        ),
+          if (showDeskViewGuides) const _DeskViewGuide(),
+        ],
       ),
     );
   }
 }
 
-class _DiagnosticTogglePill extends StatelessWidget {
-  const _DiagnosticTogglePill({required this.active, required this.onTap});
+/// A small button that sits on the viewfinder glass.
+class _GlassToggle extends StatelessWidget {
+  const _GlassToggle({
+    required this.label,
+    required this.active,
+    required this.onTap,
+  });
 
+  final String label;
   final bool active;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final bg = active ? scheme.primary : Colors.transparent;
-    final fg = active ? scheme.onPrimary : scheme.onSurface;
-    final label = active ? 'Stop Test Feed' : 'Test Feed';
-
+    final tokens = LensBridgeTokens.of(context);
     return Semantics(
-      button: true,
       toggled: active,
-      label: '$label diagnostic IOSurface video pattern',
-      excludeSemantics: true,
-      child: Material(
-        color: bg,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-          side: BorderSide(color: active ? scheme.primary : scheme.outline),
+      child: TextButton.icon(
+        style: TextButton.styleFrom(
+          backgroundColor: active ? tokens.focusMark : const Color(0xB3101214),
+          foregroundColor: active ? tokens.onFocusMark : tokens.osdText,
+          minimumSize: const Size(48, 40),
+          padding: const EdgeInsets.symmetric(horizontal: LensBridgeSpacing.md),
         ),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(12),
-          onTap: onTap,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minWidth: 56, minHeight: 48),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(
-                horizontal: LensBridgeSpacing.md,
-                vertical: LensBridgeSpacing.sm,
-              ),
-              child: Center(
-                widthFactor: 1,
-                child: Text(
-                  label,
-                  style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                    color: fg,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-            ),
-          ),
+        onPressed: onTap,
+        icon: Icon(
+          active ? Icons.stop_rounded : Icons.grid_view_rounded,
+          size: 16,
         ),
+        label: Text(label),
       ),
     );
   }
 }
 
-class _StandbySlateBackdrop extends StatelessWidget {
-  const _StandbySlateBackdrop({
-    required this.peerLabel,
-    required this.formatLabel,
-    required this.consumerCount,
-  });
+class _StandbySlate extends StatelessWidget {
+  const _StandbySlate({required this.phone, required this.connected});
 
-  final String peerLabel;
-  final String formatLabel;
-  final int consumerCount;
+  final String? phone;
+  final bool connected;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final consumersLabel = consumerCount == 1
-        ? '1 app reading LensBridge Camera'
-        : '$consumerCount apps reading LensBridge Camera';
+    final tokens = LensBridgeTokens.of(context);
+    final (String title, String body) = phone != null && connected
+        ? (
+            '$phone is ready',
+            'Choose LensBridge Camera in a video app to start the picture.',
+          )
+        : (
+            'Waiting for your phone',
+            'Open LensBridge on your phone, or pair one from Pair phone.',
+          );
 
-    return DecoratedBox(
-      decoration: const BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: <Color>[Color(0xFF0F172A), Color(0xFF1E293B)],
-        ),
-      ),
-      child: Center(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(LensBridgeSpacing.lg),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              const Icon(
-                Icons.videocam_outlined,
-                color: Color(0xFFF8FAFC),
-                size: 36,
-              ),
-              const SizedBox(height: LensBridgeSpacing.sm),
-              Text(
-                peerLabel,
-                textAlign: TextAlign.center,
-                style: theme.textTheme.titleMedium?.copyWith(
-                  color: const Color(0xFFF8FAFC),
-                  fontWeight: FontWeight.w700,
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        return Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(LensBridgeSpacing.xl),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                if (constraints.maxHeight >= 260) ...<Widget>[
+                  BrandIllustration(
+                    BrandIllustrationKind.mount,
+                    width: 150,
+                    ink: tokens.osdMuted,
+                    fill: const Color(0xFF1C2024),
+                  ),
+                  const SizedBox(height: LensBridgeSpacing.md),
+                ],
+                Text(
+                  title,
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.titleLarge?.copyWith(
+                    color: tokens.osdText,
+                  ),
                 ),
-              ),
-              const SizedBox(height: LensBridgeSpacing.xs),
-              Text(
-                '$formatLabel · $consumersLabel',
-                textAlign: TextAlign.center,
-                style: LensBridgeTheme.tabularMetricStyle(
-                  theme.textTheme.bodySmall,
-                ).copyWith(color: const Color(0xFFCBD5E1)),
-              ),
-            ],
+                const SizedBox(height: LensBridgeSpacing.xs),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 360),
+                  child: Text(
+                    body,
+                    textAlign: TextAlign.center,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: tokens.osdMuted,
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 }
 
-class _DeskViewGuideOverlay extends StatelessWidget {
-  const _DeskViewGuideOverlay();
+/// Trapezoid guide showing the desk area Desk View straightens.
+class _DeskViewGuide extends StatelessWidget {
+  const _DeskViewGuide();
 
   @override
   Widget build(BuildContext context) {
+    final tokens = LensBridgeTokens.of(context);
     return IgnorePointer(
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          border: Border.all(
-            color: const Color(0xFF6EE7B7).withValues(alpha: 0.7),
-            width: 2,
-          ),
-        ),
-        child: const Align(
-          alignment: Alignment.bottomCenter,
-          child: Padding(
-            padding: EdgeInsets.all(LensBridgeSpacing.sm),
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: Color(0xCC0F172A),
-                borderRadius: BorderRadius.all(Radius.circular(8)),
-              ),
-              child: Padding(
-                padding: EdgeInsets.symmetric(
-                  horizontal: LensBridgeSpacing.md,
-                  vertical: LensBridgeSpacing.xs,
-                ),
-                child: Text(
-                  'Desk View 0.5x Ultra-Wide Homography Active',
-                  style: TextStyle(
-                    color: Color(0xFFF8FAFC),
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
+      child: CustomPaint(painter: _TrapezoidPainter(color: tokens.focusMark)),
     );
   }
+}
+
+class _TrapezoidPainter extends CustomPainter {
+  const _TrapezoidPainter({required this.color});
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final h = size.height;
+    canvas.drawPath(
+      Path()
+        ..moveTo(w * 0.30, h * 0.40)
+        ..lineTo(w * 0.70, h * 0.40)
+        ..lineTo(w * 0.88, h * 0.86)
+        ..lineTo(w * 0.12, h * 0.86)
+        ..close(),
+      Paint()
+        ..color = color.withValues(alpha: 0.8)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_TrapezoidPainter old) => old.color != color;
 }
