@@ -94,7 +94,7 @@ class CameraStreamService : Service() {
         val notification = builder
             .setContentTitle("Streaming to Mac (LensBridge Camera)")
             .setContentText("Hardware HEVC zero-copy encoder + low-latency Wi-Fi lock active")
-            .setSmallIcon(android.R.drawable.presence_video_online)
+            .setSmallIcon(R.drawable.ic_lensbridge_glyph)
             .setOngoing(true)
             .build()
 

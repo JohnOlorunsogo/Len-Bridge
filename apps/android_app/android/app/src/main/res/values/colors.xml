@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Graphite tile behind the adaptive launcher icon. -->
+    <color name="ic_launcher_background">#1A1D20</color>
+    <!-- Launch screen behind the mark: aluminium by day, graphite at night. -->
+    <color name="launch_background">#E3E4E0</color>
+</resources>

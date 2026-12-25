@@ -122,7 +122,7 @@ class CompanionBleService : Service(), SensorEventListener {
         val notification = builder
             .setContentTitle("LensBridge Armed for Mac")
             .setContentText("0 W camera standby · BLE proximity & lid-mount sensing active")
-            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setSmallIcon(R.drawable.ic_lensbridge_glyph)
             .setOngoing(true)
             .build()
 
