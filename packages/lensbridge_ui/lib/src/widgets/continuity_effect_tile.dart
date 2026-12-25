@@ -2,8 +2,8 @@ import 'package:flutter/material.dart';
 
 import '../theme/lensbridge_theme.dart';
 
-/// Accessible toggle card for Mac-side Continuity AI & Metal effects
-/// (`Portrait Bokeh`, `Studio Light`, `Center Stage`, `Desk View`, `4K Super-Res`).
+/// An on/off row for a video effect: icon, name, one-line description and a
+/// switch. The whole row is the tap target.
 class ContinuityEffectTile extends StatelessWidget {
   /// Creates a [ContinuityEffectTile].
   const ContinuityEffectTile({
@@ -15,92 +15,79 @@ class ContinuityEffectTile extends StatelessWidget {
     super.key,
   });
 
-  /// Leading studio effect icon.
+  /// Leading icon.
   final IconData icon;
 
-  /// Primary effect label.
+  /// Effect name.
   final String title;
 
-  /// Short capability explanation.
+  /// What the effect does, in one line.
   final String subtitle;
 
-  /// Whether this Continuity effect is currently active.
+  /// Whether the effect is on.
   final bool enabled;
 
-  /// Callback fired when toggled.
+  /// Called with the new value when toggled.
   final ValueChanged<bool> onChanged;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final bg = enabled
-        ? scheme.primaryContainer
-        : (scheme.brightness == Brightness.dark
-              ? const Color(0xFF111827)
-              : const Color(0xFFFFFFFF));
-    final fg = enabled ? scheme.onPrimaryContainer : scheme.onSurface;
-    final subFg = enabled ? scheme.onPrimaryContainer : scheme.onSurfaceVariant;
+    final tokens = LensBridgeTokens.of(context);
 
     return Semantics(
-      button: true,
       toggled: enabled,
-      label: '$title, $subtitle',
+      button: true,
+      label: '$title. $subtitle',
       excludeSemantics: true,
-      child: Material(
-        color: bg,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(14),
-          side: BorderSide(
-            color: enabled ? scheme.primary : scheme.outlineVariant,
-          ),
-        ),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(14),
-          onTap: () => onChanged(!enabled),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minWidth: 48, minHeight: 56),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(
-                horizontal: LensBridgeSpacing.lg,
-                vertical: LensBridgeSpacing.md,
-              ),
-              child: Row(
-                children: <Widget>[
-                  Icon(icon, color: fg, size: 22),
-                  const SizedBox(width: LensBridgeSpacing.md),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        Text(
-                          title,
-                          style: theme.textTheme.titleSmall?.copyWith(
-                            color: fg,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          subtitle,
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: subFg,
-                          ),
-                        ),
-                      ],
+      child: InkWell(
+        borderRadius: BorderRadius.circular(LensBridgeRadii.control),
+        onTap: () => onChanged(!enabled),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 56),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(
+              horizontal: LensBridgeSpacing.sm,
+              vertical: LensBridgeSpacing.sm,
+            ),
+            child: Row(
+              children: <Widget>[
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 160),
+                  width: 36,
+                  height: 36,
+                  decoration: BoxDecoration(
+                    color: enabled
+                        ? tokens.focusMark
+                        : scheme.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(
+                      LensBridgeRadii.segment,
                     ),
                   ),
-                  const SizedBox(width: LensBridgeSpacing.sm),
-                  Icon(
-                    enabled
-                        ? Icons.check_circle_rounded
-                        : Icons.radio_button_unchecked_rounded,
-                    color: enabled ? scheme.primary : scheme.outline,
-                    size: 22,
+                  child: Icon(
+                    icon,
+                    size: 20,
+                    color: enabled ? tokens.onFocusMark : scheme.onSurface,
                   ),
-                ],
-              ),
+                ),
+                const SizedBox(width: LensBridgeSpacing.md),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Text(title, style: theme.textTheme.titleSmall),
+                      const SizedBox(height: 2),
+                      Text(subtitle, style: theme.textTheme.bodySmall),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: LensBridgeSpacing.sm),
+                ExcludeFocus(
+                  child: Switch(value: enabled, onChanged: onChanged),
+                ),
+              ],
             ),
           ),
         ),

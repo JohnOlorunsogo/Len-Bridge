@@ -57,7 +57,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.textContaining('Galaxy S24 Ultra'), findsWidgets);
-      expect(find.text('60 FPS'), findsOneWidget);
+      expect(find.text('60 fps'), findsOneWidget);
 
       // Select 0.5x Ultra-Wide lens and toggle Portrait Bokeh + Torch.
       await tester.tap(find.text('0.5x'));

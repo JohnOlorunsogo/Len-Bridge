@@ -84,8 +84,8 @@ void main() {
       ),
     );
 
-    expect(find.text('60 FPS'), findsOneWidget);
-    expect(find.text('14.5 Mbps'), findsOneWidget);
+    expect(find.text('60 fps'), findsOneWidget);
+    expect(find.text('14.5 Mb/s'), findsOneWidget);
     expect(tester.takeException(), isNull);
 
     await tester.tap(find.text('0.5x'));
@@ -151,8 +151,8 @@ void main() {
           ),
         ),
       );
-      expect(find.text('0 FPS'), findsOneWidget);
-      expect(find.text('60 FPS'), findsOneWidget);
+      expect(find.text('0 fps'), findsOneWidget);
+      expect(find.text('60 fps'), findsOneWidget);
     },
   );
 }

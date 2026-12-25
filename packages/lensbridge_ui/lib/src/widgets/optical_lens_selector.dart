@@ -1,9 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:lensbridge_ffi/lensbridge_ffi.dart';
 
-import '../theme/lensbridge_theme.dart';
+import 'segmented_choice.dart';
 
-/// Accessible `>= 48x48 dp` optical lens selector (`0.5x`, `1x`, `2x`, `3x`).
+/// Picks the phone's camera lens (`0.5x`, `1x`, `2x`, `3x`).
 class OpticalLensSelector extends StatelessWidget {
   /// Creates an [OpticalLensSelector].
   const OpticalLensSelector({
@@ -11,92 +11,50 @@ class OpticalLensSelector extends StatelessWidget {
     required this.activeZoomRatio,
     required this.onSelectLens,
     this.activeLensId,
+    this.expand = false,
     super.key,
   });
 
-  /// Available optical lens presets.
+  /// Lenses the phone reported.
   final List<CameraLensInfo> lenses;
 
-  /// Currently active optical/digital zoom multiplier.
+  /// Current zoom ratio.
   final double activeZoomRatio;
 
   /// Camera ID currently open, when known. Needed when two lenses share a zoom
   /// ratio (a standalone ultra-wide camera opened at 1.0x vs the main camera).
   final String? activeLensId;
 
-  /// Callback fired when the user taps an optical lens pill.
+  /// Called when a lens is tapped.
   final ValueChanged<CameraLensInfo> onSelectLens;
 
+  /// Stretches the lenses across the full width.
+  final bool expand;
+
   @override
   Widget build(BuildContext context) {
-    return Wrap(
-      spacing: LensBridgeSpacing.sm,
-      runSpacing: LensBridgeSpacing.sm,
-      children: <Widget>[
+    CameraLensInfo? active;
+    for (final lens in lenses) {
+      if ((activeLensId == null || lens.lensId == activeLensId) &&
+          (lens.zoomRatio - activeZoomRatio).abs() < 0.15) {
+        active = lens;
+        break;
+      }
+    }
+
+    return SegmentedChoice<CameraLensInfo>(
+      expand: expand,
+      selected: active,
+      onSelected: onSelectLens,
+      segments: <ChoiceSegment<CameraLensInfo>>[
         for (final lens in lenses)
-          _LensPillButton(
-            lens: lens,
-            isSelected:
-                (activeLensId == null || lens.lensId == activeLensId) &&
-                (lens.zoomRatio - activeZoomRatio).abs() < 0.15,
-            onTap: () => onSelectLens(lens),
+          ChoiceSegment<CameraLensInfo>(
+            value: lens,
+            label: lens.label,
+            semanticLabel: '${lens.label} lens',
+            tabular: true,
           ),
       ],
-    );
-  }
-}
-
-class _LensPillButton extends StatelessWidget {
-  const _LensPillButton({
-    required this.lens,
-    required this.isSelected,
-    required this.onTap,
-  });
-
-  final CameraLensInfo lens;
-  final bool isSelected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final bg = isSelected ? scheme.primary : Colors.transparent;
-    final fg = isSelected ? scheme.onPrimary : scheme.onSurface;
-
-    return Semantics(
-      button: true,
-      selected: isSelected,
-      label: '${lens.label} optical camera lens',
-      excludeSemantics: true,
-      child: Material(
-        color: bg,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-          side: BorderSide(color: isSelected ? scheme.primary : scheme.outline),
-        ),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(12),
-          onTap: onTap,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minWidth: 56, minHeight: 48),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(
-                horizontal: LensBridgeSpacing.md,
-                vertical: LensBridgeSpacing.sm,
-              ),
-              child: Center(
-                widthFactor: 1,
-                child: Text(
-                  lens.label,
-                  style: LensBridgeTheme.tabularMetricStyle(
-                    Theme.of(context).textTheme.labelLarge,
-                  ).copyWith(color: fg, fontWeight: FontWeight.w700),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
     );
   }
 }

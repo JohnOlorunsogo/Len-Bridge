@@ -3,8 +3,8 @@ import 'package:lensbridge_ffi/lensbridge_ffi.dart';
 
 import '../theme/lensbridge_theme.dart';
 
-/// Responsive `Wrap`-based telemetry badge strip displaying transport, FPS,
-/// bitrate, RTT latency, and phone battery/thermal health with tabular figures.
+/// A row of stream readouts (link, frame rate, bitrate, latency, phone
+/// battery), each a small label over a tabular value. Wraps on narrow widths.
 class TelemetryPillStrip extends StatelessWidget {
   /// Creates a [TelemetryPillStrip].
   const TelemetryPillStrip({
@@ -13,7 +13,7 @@ class TelemetryPillStrip extends StatelessWidget {
     super.key,
   });
 
-  /// Real-time Continuity telemetry snapshot to render.
+  /// Telemetry to show.
   final TelemetrySnapshot snapshot;
 
   /// Shows the frame rate the Mac actually receives instead of the phone's
@@ -22,103 +22,100 @@ class TelemetryPillStrip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final isLive = snapshot.phase.isStreaming;
     final fps = showReceivedFps ? snapshot.receivedFps : snapshot.encodedFps;
-    final fpsText = '${fps.toStringAsFixed(0)} FPS';
-    final mbpsText = '${snapshot.bitrateMbps.toStringAsFixed(1)} Mbps';
-    final rttText = '${snapshot.rttMs.toStringAsFixed(1)} ms';
-    final batteryLabel = snapshot.isCharging
-        ? '${snapshot.batteryPercent}% ⚡'
+    final fpsText = '${fps.toStringAsFixed(0)} fps';
+    final mbpsText = '${snapshot.bitrateMbps.toStringAsFixed(1)} Mb/s';
+    final rttText = '${snapshot.rttMs.toStringAsFixed(0)} ms';
+    final batteryText = snapshot.isCharging
+        ? '${snapshot.batteryPercent}%, charging'
         : '${snapshot.batteryPercent}%';
 
     return Wrap(
-      spacing: LensBridgeSpacing.sm,
-      runSpacing: LensBridgeSpacing.sm,
+      spacing: LensBridgeSpacing.xl,
+      runSpacing: LensBridgeSpacing.md,
       children: <Widget>[
-        _MetricPill(
-          icon: snapshot.transport.isWired ? Icons.usb_rounded : Icons.wifi,
-          label: snapshot.transport.label,
-          accentHighlight: isLive,
-          semanticLabel: 'Active transport ${snapshot.transport.label}',
+        _Readout(
+          icon: snapshot.transport.isWired
+              ? Icons.usb_rounded
+              : Icons.wifi_rounded,
+          label: 'Link',
+          value: snapshot.transport.label,
+          semanticLabel: 'Connected over ${snapshot.transport.label}',
         ),
-        _MetricPill(
-          icon: Icons.speed_rounded,
-          label: fpsText,
+        _Readout(
+          label: 'Frame rate',
+          value: fpsText,
           semanticLabel: 'Frame rate $fpsText',
         ),
-        _MetricPill(
-          icon: Icons.graphic_eq_rounded,
-          label: mbpsText,
+        _Readout(
+          label: 'Bitrate',
+          value: mbpsText,
           semanticLabel: 'Video bitrate $mbpsText',
         ),
-        _MetricPill(
-          icon: Icons.timer_outlined,
-          label: rttText,
+        _Readout(
+          label: 'Latency',
+          value: rttText,
           semanticLabel: 'Round-trip latency $rttText',
         ),
-        _MetricPill(
+        _Readout(
           icon: snapshot.isCharging
               ? Icons.battery_charging_full_rounded
               : Icons.battery_std_rounded,
-          label: '$batteryLabel · ${snapshot.thermalState}',
+          label: 'Phone',
+          value: batteryText,
           semanticLabel:
-              'Phone battery ${snapshot.batteryPercent} percent, '
-              'thermal ${snapshot.thermalState}',
+              'Phone battery ${snapshot.batteryPercent} percent'
+              '${snapshot.isCharging ? ', charging' : ''}, '
+              'temperature ${snapshot.thermalState}',
         ),
       ],
     );
   }
 }
 
-class _MetricPill extends StatelessWidget {
-  const _MetricPill({
-    required this.icon,
+class _Readout extends StatelessWidget {
+  const _Readout({
     required this.label,
+    required this.value,
     required this.semanticLabel,
-    this.accentHighlight = false,
+    this.icon,
   });
 
-  final IconData icon;
   final String label;
+  final String value;
   final String semanticLabel;
-  final bool accentHighlight;
+  final IconData? icon;
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final bg = accentHighlight
-        ? scheme.secondaryContainer
-        : scheme.surfaceContainerHighest.withValues(alpha: 0.55);
-    final fg = accentHighlight ? scheme.onSecondaryContainer : scheme.onSurface;
-
+    final theme = Theme.of(context);
     return Semantics(
       label: semanticLabel,
       excludeSemantics: true,
-      child: Container(
-        padding: const EdgeInsets.symmetric(
-          horizontal: LensBridgeSpacing.md,
-          vertical: LensBridgeSpacing.sm,
-        ),
-        decoration: BoxDecoration(
-          color: bg,
-          borderRadius: BorderRadius.circular(999),
-          border: Border.all(color: scheme.outlineVariant),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Icon(icon, size: 16, color: fg),
-            const SizedBox(width: 6),
-            Flexible(
-              child: Text(
-                label,
-                style: LensBridgeTheme.tabularMetricStyle(
-                  Theme.of(context).textTheme.labelMedium,
-                ).copyWith(color: fg, fontWeight: FontWeight.w600),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Text(label, style: theme.textTheme.labelSmall),
+          const SizedBox(height: 2),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              if (icon != null) ...<Widget>[
+                Icon(icon, size: 16, color: theme.colorScheme.onSurface),
+                const SizedBox(width: LensBridgeSpacing.xs),
+              ],
+              Flexible(
+                child: Text(
+                  value,
+                  style: LensBridgeTheme.tabularMetricStyle(
+                    theme.textTheme.titleSmall,
+                  ),
+                ),
               ),
-            ),
-          ],
-        ),
+            ],
+          ),
+        ],
       ),
     );
   }
